@@ -1,0 +1,537 @@
+mod cache;
+mod drive;
+mod journal;
+mod pack;
+mod store;
+mod tree;
+
+use drive::Drive;
+use fuser::*;
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use tree::{BLOCK, NONE, Node, Tree};
+
+/// Every change goes through this program, so the kernel may remember what it was told.
+const FOREVER: Duration = Duration::from_secs(86400 * 365);
+/// Programs that read files on their own account. They may look at what is here, but do not make the drive fetch things.
+const UNINVITED: [&str; 12] = ["localsearch", "localsearch-3", "localsearch-ext", "tracker-miner-f", "tracker-extract", "baloo_file", "baloo_file_extr", "tumblerd", "ffmpegthumbnail", "totem-video-thu", "gnome-desktop-t", "updatedb"];
+
+#[derive(Default)]
+struct Opened {
+    normal: u32,
+    direct: u32,
+    first: u32,
+    backing: Option<Arc<BackingId>>,
+}
+
+struct Attic {
+    d: Arc<Drive>,
+    rt: tokio::runtime::Handle,
+    uid: u32,
+    gid: u32,
+    direct_ok: bool,
+    /// Open files, and whether the kernel reads them directly from the cache.
+    opened: Mutex<HashMap<u32, Opened>>,
+}
+
+fn id(ino: INodeNo) -> u32 {
+    ino.0 as u32 - 1
+}
+fn no(x: i32) -> Errno {
+    Errno::from_i32(x)
+}
+fn uninvited(r: &Request) -> bool {
+    std::fs::read_to_string(format!("/proc/{}/comm", r.pid())).is_ok_and(|c| UNINVITED.contains(&c.trim_end()))
+}
+
+impl Attic {
+    fn attr(&self, i: u32, n: &Node) -> FileAttr {
+        let t = UNIX_EPOCH + Duration::from_nanos(n.mtime.max(0) as u64);
+        FileAttr {
+            ino: INodeNo(i as u64 + 1), size: n.size, blocks: n.size.div_ceil(512),
+            atime: t, mtime: t, ctime: t, crtime: t,
+            kind: match n.kind() {
+                libc::S_IFDIR => FileType::Directory,
+                libc::S_IFLNK => FileType::Symlink,
+                libc::S_IFIFO => FileType::NamedPipe,
+                libc::S_IFSOCK => FileType::Socket,
+                _ => FileType::RegularFile,
+            },
+            perm: n.mode & 0o7777, nlink: (n.parent != NONE) as u32, uid: self.uid, gid: self.gid, rdev: 0, blksize: 1 << 17, flags: 0,
+        }
+    }
+    fn found(&self, t: &Tree, i: u32) -> (FileAttr, Generation) {
+        (self.attr(i, &t.nodes[i as usize]), Generation(t.reused.get(&i).copied().unwrap_or(0)))
+    }
+    fn entry(&self, r: Result<u32, i32>, reply: ReplyEntry) {
+        match r {
+            Ok(i) => {
+                let (a, g) = self.found(&self.d.tree.read().unwrap(), i);
+                reply.entry(&FOREVER, &a, g)
+            }
+            Err(x) => reply.error(no(x)),
+        }
+    }
+    fn empty(r: Result<(), i32>, reply: ReplyEmpty) {
+        match r {
+            Ok(()) => reply.ok(),
+            Err(x) => reply.error(no(x)),
+        }
+    }
+    /// Counts an open file and picks how the kernel may treat it.
+    fn begin(&self, i: u32, n: &Node, write: bool, reply: &ReplyOpen) -> (FileHandle, FopenFlags, Option<Arc<BackingId>>) {
+        let flags = FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_NOFLUSH;
+        let c = &self.d.cache;
+        // Small files count too, because they can grow into large ones while they are open.
+        let mut m = self.opened.lock().unwrap();
+        let o = m.entry(i).or_default();
+        if !n.is_large() {
+            o.normal += 1;
+            return (FileHandle(3), flags, None);
+        }
+        // The kernel refuses to mix its own cache and direct reads on one file. A writer then goes around both.
+        if write && o.direct > 0 {
+            return (FileHandle(2), FopenFlags::FOPEN_DIRECT_IO | FopenFlags::FOPEN_NOFLUSH, None);
+        }
+        if self.direct_ok && !write && o.normal == 0 {
+            if o.backing.is_none() {
+                c.pinned.lock().unwrap().insert(n.first);
+                let all = {
+                    let _g = c.guard.read().unwrap();
+                    let t = self.d.tree.read().unwrap();
+                    (0..n.size.div_ceil(BLOCK) as u32).all(|k| t.block(n, k).is_some_and(|b| c.present(b)))
+                };
+                if all && let Ok(f) = c.file(n.first) && f.set_len(n.size).is_ok() {
+                    o.backing = reply.open_backing(&*f).map_err(|x| eprintln!("direct reads are off: {x}")).ok().map(Arc::new);
+                }
+                if o.backing.is_none() {
+                    c.pinned.lock().unwrap().remove(&n.first);
+                }
+                o.first = n.first;
+            }
+            if let Some(b) = o.backing.clone() {
+                o.direct += 1;
+                return (FileHandle(1), FopenFlags::FOPEN_NOFLUSH, Some(b));
+            }
+        }
+        o.normal += 1;
+        (FileHandle(3), flags, None)
+    }
+}
+
+impl Filesystem for Attic {
+    fn init(&mut self, _r: &Request, c: &mut KernelConfig) -> io::Result<()> {
+        let _ = c.set_max_readahead(1 << 20);
+        let _ = c.set_max_write(1 << 20);
+        let _ = c.set_max_background(256);
+        for f in [InitFlags::FUSE_DO_READDIRPLUS, InitFlags::FUSE_PARALLEL_DIROPS, InitFlags::FUSE_CACHE_SYMLINKS, InitFlags::FUSE_ASYNC_READ, InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP] {
+            let _ = c.add_capabilities(f);
+        }
+        self.direct_ok = c.add_capabilities(InitFlags::FUSE_PASSTHROUGH).is_ok() && c.set_max_stack_depth(1).is_ok();
+        Ok(())
+    }
+    fn lookup(&self, _r: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let t = self.d.tree.read().unwrap();
+        match t.lookup(id(parent), name.as_bytes()) {
+            Some(i) => {
+                let (a, g) = self.found(&t, i);
+                reply.entry(&FOREVER, &a, g)
+            }
+            None => {
+                // Inode 0 lets the kernel remember that there is no such file.
+                let a = FileAttr { ino: INodeNo(0), ..self.attr(0, &Node::default()) };
+                reply.entry(&FOREVER, &a, Generation(0))
+            }
+        }
+    }
+    fn getattr(&self, _r: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+        match self.d.node(id(ino)) {
+            Ok(n) => reply.attr(&FOREVER, &self.attr(id(ino), &n)),
+            Err(x) => reply.error(no(x)),
+        }
+    }
+    fn setattr(&self, _r: &Request, ino: INodeNo, s: SetAttr, _fh: Option<FileHandle>, _k: bool, reply: ReplyAttr) {
+        let i = id(ino);
+        if s.uid.is_some_and(|u| u != self.uid) || s.gid.is_some_and(|g| g != self.gid) {
+            return reply.error(Errno::EPERM); // everything belongs to the person who mounted the drive
+        }
+        let mtime = s.mtime.map(|t| match t {
+            TimeOrNow::Now => tree::now(),
+            TimeOrNow::SpecificTime(t) => t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64),
+        });
+        let (d, uid, gid) = (self.d.clone(), self.uid, self.gid);
+        let rest = move |d: &Drive| {
+            if s.mode.is_some() || mtime.is_some() {
+                d.set(i, s.mode.map(|m| m.bits()), mtime)?;
+            }
+            d.node(i)
+        };
+        let answer = move |r: Result<Node, i32>, reply: ReplyAttr| match r {
+            Ok(n) => reply.attr(&FOREVER, &Attic::plain_attr(uid, gid, i, &n)),
+            Err(x) => reply.error(no(x)),
+        };
+        match s.size.map_or(Ok(true), |z| self.d.resize(i, z)) {
+            Ok(true) => answer(rest(&d), reply),
+            Err(x) => reply.error(no(x)),
+            Ok(false) => {
+                self.rt.spawn(async move {
+                    let r = d.resize_wait(i, s.size.unwrap()).await.and_then(|_| rest(&d));
+                    answer(r, reply)
+                });
+            }
+        }
+    }
+    fn readlink(&self, _r: &Request, ino: INodeNo, reply: ReplyData) {
+        let (d, i) = (self.d.clone(), id(ino));
+        self.rt.spawn(async move {
+            match d.read_wait(i, 0, 4096).await {
+                Ok(v) => reply.data(&v),
+                Err(x) => reply.error(no(x)),
+            }
+        });
+    }
+    fn mknod(&self, _r: &Request, parent: INodeNo, name: &OsStr, kind: FileType, mode: Mode, umask: Mode, _rdev: u32, _o: Owner, _s: &[SecurityContext<'_>], reply: ReplyEntry) {
+        let kind = match kind {
+            FileType::RegularFile => libc::S_IFREG,
+            FileType::NamedPipe => libc::S_IFIFO,
+            FileType::Socket => libc::S_IFSOCK,
+            _ => return reply.error(Errno::EPERM),
+        };
+        self.entry(self.d.make(id(parent), name.as_bytes(), kind as u16 | mode.bits() & !umask.bits() & 0o7777, &[]), reply);
+    }
+    fn mkdir(&self, _r: &Request, parent: INodeNo, name: &OsStr, mode: Mode, umask: Mode, _o: Owner, _s: &[SecurityContext<'_>], reply: ReplyEntry) {
+        self.entry(self.d.make(id(parent), name.as_bytes(), libc::S_IFDIR as u16 | mode.bits() & !umask.bits() & 0o7777, &[]), reply);
+    }
+    fn symlink(&self, _r: &Request, parent: INodeNo, name: &OsStr, target: &Path, _o: Owner, _s: &[SecurityContext<'_>], reply: ReplyEntry) {
+        self.entry(self.d.make(id(parent), name.as_bytes(), libc::S_IFLNK as u16 | 0o777, target.as_os_str().as_bytes()), reply);
+    }
+    fn unlink(&self, _r: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        Self::empty(self.d.remove(id(parent), name.as_bytes(), false), reply);
+    }
+    fn rmdir(&self, _r: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        Self::empty(self.d.remove(id(parent), name.as_bytes(), true), reply);
+    }
+    fn rename(&self, _r: &Request, parent: INodeNo, name: &OsStr, to: INodeNo, new: &OsStr, flags: RenameFlags, _o: Option<Owner>, reply: ReplyEmpty) {
+        if flags.contains(RenameFlags::RENAME_WHITEOUT) {
+            return reply.error(Errno::EINVAL);
+        }
+        let (keep, swap) = (flags.contains(RenameFlags::RENAME_NOREPLACE), flags.contains(RenameFlags::RENAME_EXCHANGE));
+        Self::empty(self.d.rename(id(parent), name.as_bytes(), id(to), new.as_bytes(), keep, swap), reply);
+    }
+    fn opendir(&self, _r: &Request, ino: INodeNo, _f: OpenFlags, reply: ReplyOpen) {
+        // The listing as it is now, so that deleting files while going through a folder skips nothing.
+        match self.d.tree.read().unwrap().kids(id(ino)) {
+            Some(k) => reply.opened(FileHandle(Arc::into_raw(k.clone()) as u64), FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE),
+            None => reply.error(Errno::ENOENT),
+        }
+    }
+    fn releasedir(&self, _r: &Request, _i: INodeNo, fh: FileHandle, _f: OpenFlags, reply: ReplyEmpty) {
+        // Made by into_raw in opendir, and released exactly once.
+        drop(unsafe { Arc::from_raw(fh.0 as *const Vec<u32>) });
+        reply.ok();
+    }
+    fn readdirplus(&self, _r: &Request, ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectoryPlus) {
+        let i = id(ino);
+        let kids = unsafe { &*(fh.0 as *const Vec<u32>) };
+        let t = self.d.tree.read().unwrap();
+        for k in offset..kids.len() as u64 + 2 {
+            let (n, name): (u32, &[u8]) = match k {
+                0 => (i, b"."),
+                1 => (t.get(i).map(|d| d.parent).filter(|&p| p != NONE).unwrap_or(i), b".."),
+                _ => {
+                    let n = kids[k as usize - 2];
+                    if !t.get(n).is_some_and(|x| x.parent == i) {
+                        continue; // gone since the folder was opened
+                    }
+                    (n, t.name(n))
+                }
+            };
+            let (a, g) = self.found(&t, n);
+            if reply.add(k + 1, OsStr::from_bytes(name), &FOREVER, &a, g) {
+                break;
+            }
+        }
+        reply.ok();
+    }
+    fn readdir(&self, _r: &Request, ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
+        let kids = unsafe { &*(fh.0 as *const Vec<u32>) };
+        let t = self.d.tree.read().unwrap();
+        for k in offset..kids.len() as u64 {
+            let n = kids[k as usize];
+            if t.get(n).is_some_and(|x| x.parent == id(ino)) && reply.add(INodeNo(n as u64 + 1), k + 1, self.attr(n, &t.nodes[n as usize]).kind, OsStr::from_bytes(t.name(n))) {
+                break;
+            }
+        }
+        reply.ok();
+    }
+    fn create(&self, _r: &Request, parent: INodeNo, name: &OsStr, mode: Mode, umask: Mode, _f: OpenFlags, _k: bool, _o: Owner, _s: &[SecurityContext<'_>], reply: ReplyCreate) {
+        let r = self.d.make(id(parent), name.as_bytes(), libc::S_IFREG as u16 | mode.bits() & !umask.bits() & 0o7777, &[]).and_then(|i| self.d.opened(i).map(|_| i));
+        match r {
+            Ok(i) => {
+                self.opened.lock().unwrap().entry(i).or_default().normal += 1;
+                let (a, g) = self.found(&self.d.tree.read().unwrap(), i);
+                reply.created(&FOREVER, &a, g, FileHandle(3), FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_NOFLUSH)
+            }
+            Err(x) => reply.error(no(x)),
+        }
+    }
+    fn open(&self, r: &Request, ino: INodeNo, f: OpenFlags, _k: bool, reply: ReplyOpen) {
+        let i = id(ino);
+        let n = match self.d.opened(i) {
+            Ok(n) => n,
+            Err(x) => return reply.error(no(x)),
+        };
+        // The content of a small file is wanted right after the open, so start now.
+        if n.is_packed() && (self.d.cache.present(n.first) || !uninvited(r)) {
+            self.d.cache.touch(n.first);
+        }
+        let (fh, flags, direct) = self.begin(i, &n, f.acc_mode() != OpenAccMode::O_RDONLY, &reply);
+        match direct {
+            Some(b) => reply.opened_passthrough(fh, flags, &b),
+            None => reply.opened(fh, flags),
+        }
+    }
+    fn release(&self, _r: &Request, ino: INodeNo, fh: FileHandle, _f: OpenFlags, _l: Option<LockOwner>, _fl: bool, reply: ReplyEmpty) {
+        let i = id(ino);
+        if fh.0 == 1 || fh.0 == 3 {
+            let mut m = self.opened.lock().unwrap();
+            if let Some(o) = m.get_mut(&i) {
+                if fh.0 == 1 { o.direct -= 1 } else { o.normal -= 1 }
+                if o.direct == 0 && o.backing.take().is_some() {
+                    self.d.cache.pinned.lock().unwrap().remove(&o.first);
+                }
+                if o.normal + o.direct == 0 {
+                    m.remove(&i);
+                }
+            }
+        }
+        self.d.closed(i);
+        reply.ok();
+    }
+    fn read(&self, r: &Request, ino: INodeNo, _fh: FileHandle, off: u64, size: u32, _f: OpenFlags, _l: Option<LockOwner>, reply: ReplyData) {
+        let i = id(ino);
+        match self.d.read(i, off, size as usize, Some(&|| !uninvited(r))) {
+            Ok(Some(v)) => reply.data(&v),
+            Err(x) => reply.error(no(x)),
+            Ok(None) => {
+                self.d.cache.stalls.fetch_add(1, Relaxed);
+                let d = self.d.clone();
+                self.rt.spawn(async move {
+                    match d.read_wait(i, off, size as usize).await {
+                        Ok(v) => reply.data(&v),
+                        Err(x) => reply.error(no(x)),
+                    }
+                });
+            }
+        }
+    }
+    fn write(&self, _r: &Request, ino: INodeNo, _fh: FileHandle, off: u64, data: &[u8], _w: WriteFlags, _f: OpenFlags, _l: Option<LockOwner>, reply: ReplyWrite) {
+        let i = id(ino);
+        match self.d.write(i, off, data) {
+            Ok(true) => reply.written(data.len() as u32),
+            Err(x) => reply.error(no(x)),
+            Ok(false) => {
+                let (d, data) = (self.d.clone(), data.to_vec());
+                self.rt.spawn(async move {
+                    for _ in 0..50 {
+                        if let Err(x) = d.ready_to_write(i, off, data.len()).await {
+                            return reply.error(no(x));
+                        }
+                        match d.write(i, off, &data) {
+                            Ok(true) => return reply.written(data.len() as u32),
+                            Ok(false) => continue,
+                            Err(x) => return reply.error(no(x)),
+                        }
+                    }
+                    reply.error(Errno::EIO)
+                });
+            }
+        }
+    }
+    fn fallocate(&self, _r: &Request, ino: INodeNo, _fh: FileHandle, offset: u64, length: u64, mode: FallocateFlags, reply: ReplyEmpty) {
+        if mode == FallocateFlags::FALLOC_FL_KEEP_SIZE {
+            return reply.ok(); // space is only taken when something is written
+        }
+        if !mode.is_empty() {
+            return reply.error(Errno::EOPNOTSUPP);
+        }
+        let (d, i, end) = (self.d.clone(), id(ino), offset + length);
+        self.rt.spawn(async move {
+            let grow = d.node(i).is_ok_and(|n| n.size < end);
+            Self::empty(if grow { d.resize_wait(i, end).await } else { Ok(()) }, reply)
+        });
+    }
+    fn fsync(&self, _r: &Request, ino: INodeNo, _fh: FileHandle, _d: bool, reply: ReplyEmpty) {
+        let (d, i) = (self.d.clone(), id(ino));
+        self.rt.spawn_blocking(move || Self::empty(d.fsync(i), reply));
+    }
+    fn fsyncdir(&self, _r: &Request, _i: INodeNo, _fh: FileHandle, _d: bool, reply: ReplyEmpty) {
+        let d = self.d.clone();
+        self.rt.spawn_blocking(move || Self::empty(d.sync().map_err(|_| libc::EIO), reply));
+    }
+    fn syncfs(&self, _r: &Request, _i: INodeNo, reply: ReplyEmpty) {
+        let d = self.d.clone();
+        self.rt.spawn_blocking(move || Self::empty(d.sync().map_err(|_| libc::EIO), reply));
+    }
+    fn statfs(&self, _r: &Request, _i: INodeNo, reply: ReplyStatfs) {
+        let t = self.d.tree.read().unwrap();
+        let used = t.nodes.iter().map(|n| n.size.div_ceil(4096)).sum::<u64>();
+        let free = 1u64 << 30; // the bucket has no size limit, so show 4 TB free
+        reply.statfs(used + free, free, free, t.nodes.len() as u64, 1 << 30, 4096, 255, 4096);
+    }
+}
+
+impl Attic {
+    fn plain_attr(uid: u32, gid: u32, i: u32, n: &Node) -> FileAttr {
+        let t = UNIX_EPOCH + Duration::from_nanos(n.mtime.max(0) as u64);
+        let kind = if n.is_dir() { FileType::Directory } else if n.kind() == libc::S_IFLNK { FileType::Symlink } else { FileType::RegularFile };
+        FileAttr { ino: INodeNo(i as u64 + 1), size: n.size, blocks: n.size.div_ceil(512), atime: t, mtime: t, ctime: t, crtime: t, kind, perm: n.mode & 0o7777, nlink: 1, uid, gid, rdev: 0, blksize: 1 << 17, flags: 0 }
+    }
+}
+
+/// Prints warnings from the FUSE library, such as a reply the kernel did not accept.
+struct Stderr;
+impl log::Log for Stderr {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+    fn log(&self, r: &log::Record) {
+        let t = r.args().to_string();
+        if !t.contains("[Not Implemented]") {
+            eprintln!("{}: {t}", r.target());
+        }
+    }
+    fn flush(&self) {}
+}
+
+/// Asks a running drive something through the socket in its cache folder.
+fn ask(cache: &str, what: &str) -> io::Result<()> {
+    let mut s = std::os::unix::net::UnixStream::connect(Path::new(cache).join("ctl")).map_err(|_| io::Error::other("no drive is running with this cache folder"))?;
+    s.write_all(what.as_bytes())?;
+    s.shutdown(std::net::Shutdown::Write)?;
+    let mut t = String::new();
+    s.read_to_string(&mut t)?;
+    print!("{t}");
+    Ok(())
+}
+
+/// Answers status and sync requests. Sync returns when everything is in the bucket.
+fn listen(d: Arc<Drive>, cache: &Path, uid: u32, gid: u32, rt: tokio::runtime::Handle) -> io::Result<()> {
+    let p = cache.join("ctl");
+    let _ = std::fs::remove_file(&p);
+    let l = std::os::unix::net::UnixListener::bind(&p)?;
+    std::os::unix::fs::chown(&p, Some(uid), Some(gid))?;
+    std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    std::thread::spawn(move || for s in l.incoming().flatten() {
+        let (d, rt, mut s) = (d.clone(), rt.clone(), s);
+        std::thread::spawn(move || {
+            let mut q = String::new();
+            let _ = s.read_to_string(&mut q);
+            while q == "sync" && !d.all_sent() {
+                if let Err(x) = rt.block_on(d.send(true)) {
+                    let _ = writeln!(s, "not sent yet: {x}");
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+            }
+            let line = rt.block_on(d.store.reachable());
+            let _ = s.write_all(d.status(line).as_bytes());
+        });
+    });
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let _ = log::set_logger(&Stderr).map(|_| log::set_max_level(log::LevelFilter::Warn));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(3).enable_all().build()?;
+    match args.iter().map(|s| s.as_str()).collect::<Vec<_>>()[..] {
+        ["pack", src, url] => rt.block_on(pack::pack(Path::new(src), Arc::new(store::Store::new(url)?))),
+        ["status", cache] => ask(cache, "status"),
+        ["sync", cache] => ask(cache, "sync"),
+        ["mount", url, dir, cache, budget_mb, ref opts @ ..] => {
+            let t = Instant::now();
+            let store = Arc::new(store::Store::new(url)?);
+            let budget = budget_mb.parse::<u64>().map_err(io::Error::other)? << 20;
+            let d = Arc::new(rt.block_on(Drive::open(store.clone(), Path::new(cache), budget, !opts.contains(&"nolearn")))?);
+            let (warm, c) = (store.clone(), d.cache.clone());
+            rt.spawn(async move {
+                // Keep a few connections open while the drive is in use.
+                let mut seen = u64::MAX;
+                loop {
+                    let now = c.touches();
+                    if now != seen {
+                        warm.warm(8).await;
+                    }
+                    seen = now;
+                    tokio::time::sleep(Duration::from_secs(45)).await;
+                }
+            });
+            let sender = d.clone();
+            rt.spawn(async move {
+                let mut wait = 1;
+                loop {
+                    let r = sender.send(false).await;
+                    let r = match r { Ok(false) => match sender.tidy().await { Ok(()) => sender.shorten().await.map(|_| false), Err(x) => Err(x) }, r => r };
+                    sender.cache.stuck.store(r.is_err(), Relaxed);
+                    wait = match r {
+                        Ok(true) => 0,
+                        Ok(false) => 1,
+                        Err(x) => {
+                            eprintln!("could not send changes, they are safe on this PC: {x}");
+                            (wait * 2).clamp(5, 60)
+                        }
+                    };
+                    tokio::time::sleep(Duration::from_millis((wait * 1000).max(100))).await;
+                }
+            });
+            let k = d.clone();
+            std::thread::spawn(move || k.keep());
+            // At shutdown the drive may still be in use, so that it cannot be unmounted first.
+            let last = d.clone();
+            rt.spawn(async move {
+                use tokio::signal::unix::{SignalKind, signal};
+                let (Ok(mut a), Ok(mut b)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else { return };
+                tokio::select! { _ = a.recv() => {}, _ = b.recv() => {} }
+                let r = tokio::task::spawn_blocking(move || last.stop()).await;
+                eprintln!("stopped by a signal: {r:?}");
+                std::process::exit(!matches!(r, Ok(Ok(()))) as i32)
+            });
+            let var = |k: &str| std::env::var(k).ok().and_then(|v| v.parse().ok());
+            let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+            let (me, group) = (var("SUDO_UID").unwrap_or(uid), var("SUDO_GID").unwrap_or(gid));
+            listen(d.clone(), Path::new(cache), me, group, rt.handle().clone())?;
+            eprintln!("ready in {} ms, {} items", t.elapsed().as_millis(), d.tree.read().unwrap().nodes.len());
+            if std::env::var_os("ATTIC_TRACE").is_some() {
+                let c = d.cache.clone();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(Duration::from_secs(5));
+                    eprintln!("{} requests", c.requests());
+                    c.explain();
+                });
+            }
+            let fs = Attic { d: d.clone(), rt: rt.handle().clone(), uid: me, gid: group, direct_ok: false, opened: Default::default() };
+            let mut c = Config::default();
+            c.mount_options = vec![MountOption::RW, MountOption::FSName("attic".into()), MountOption::Subtype("attic".into()), MountOption::DefaultPermissions, MountOption::NoSuid, MountOption::NoDev];
+            c.acl = if uid == 0 { SessionACL::All } else { SessionACL::Owner };
+            c.n_threads = Some(4);
+            c.clone_fd = true;
+            fuser::mount(fs, dir, &c)?;
+            // Let an upload under way finish, but do not hold up a shutdown for it.
+            let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), d.sending.lock()).await.map(|_| ()) });
+            d.stop()?;
+            eprintln!("stopped: {} requests ({} asked twice), {} KB down, {} reads waited, {} blocks fetched, {} of them never used; {}",
+                store.gets.load(Relaxed), store.again.load(Relaxed), store.bytes.load(Relaxed) >> 10, d.cache.stalls.load(Relaxed), d.cache.fetched.load(Relaxed), d.cache.unused(), d.status("end").replace('\n', ", "));
+            std::process::exit(0)
+        }
+        _ => {
+            eprintln!("attic pack <folder> <bucket url>\nattic mount <bucket url> <mount point> <cache folder> <cache MB> [nolearn]\nattic status <cache folder>\nattic sync <cache folder>");
+            std::process::exit(2)
+        }
+    }
+}

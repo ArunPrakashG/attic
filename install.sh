@@ -1,0 +1,33 @@
+#!/bin/bash
+# Installs the drive as a service that starts with the PC.
+# Usage: install.sh <bucket url> <mount point> <cache MB> [key file]
+set -e
+[ $# -ge 3 ] || { sed -n 2,3p "$0"; exit 1; }
+HERE=$(cd "$(dirname "$0")" && pwd); URL=$1; M=$2; MB=$3; KEY=${4:-$HOME/.config/attic/r2.key}; CACHE=$HOME/.cache/attic
+[ "$(stat -c %a "$KEY")" = 600 ] || { echo "$KEY must exist and be readable only by you (mode 600)"; exit 1; }
+mkdir -p "$M" "$CACHE"
+sudo install -m 755 "$HERE/target/release/attic" /usr/local/bin/attic
+sudo tee /etc/systemd/system/attic.service > /dev/null <<E
+[Unit]
+Description=Attic cloud drive on $M
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Environment=ATTIC_KEY_FILE=$KEY SUDO_UID=$(id -u) SUDO_GID=$(id -g)
+ExecStartPre=-/usr/bin/umount -l "$M"
+ExecStart=/usr/local/bin/attic mount "$URL" "$M" "$CACHE" $MB
+ExecStop=-/usr/bin/umount "$M"
+ExecStopPost=-/usr/bin/umount -l "$M"
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=5
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target
+E
+sudo systemctl daemon-reload
+sudo systemctl enable --now attic.service
+sleep 2; systemctl --no-pager --lines=3 status attic.service || true
+echo "Status: sudo attic status $CACHE"

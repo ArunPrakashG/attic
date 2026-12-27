@@ -1,0 +1,217 @@
+//! The remote side: requests against an S3 style bucket address, signed when a key is set.
+use bytes::Bytes;
+use ring::{digest, hmac};
+use std::io::{self, Error};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+struct Key {
+    id: String,
+    secret: String,
+}
+
+pub struct Store {
+    http: reqwest::Client,
+    /// Uploads have connections of their own, so that they do not hold up reads.
+    up: reqwest::Client,
+    base: String,
+    host: String,
+    /// The part of the address after the host: "/bucket".
+    path: String,
+    key: Option<Key>,
+    region: String,
+    /// Usual wait for the start of a reply, in microseconds.
+    usual: AtomicU64,
+    /// Requests that were slow enough to be asked a second time.
+    pub again: AtomicU64,
+    pub gets: AtomicU64,
+    pub bytes: AtomicU64,
+}
+
+fn e<T: std::fmt::Display>(x: T) -> Error {
+    Error::other(x.to_string())
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// UTC date and time as S3 signatures want them: 20260131 and 20260131T235959Z.
+fn stamps(secs: u64) -> (String, String) {
+    let (days, s) = ((secs / 86400) as i64, secs % 86400);
+    // Days to a calendar date, counting years from March so that leap days come last.
+    let z = days + 719468;
+    let era = z / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let y = yoe + era * 400 + (m <= 2) as i64;
+    let day = format!("{y:04}{m:02}{d:02}");
+    let time = format!("{day}T{:02}{:02}{:02}Z", s / 3600, s / 60 % 60, s % 60);
+    (day, time)
+}
+
+impl Store {
+    pub fn new(base: &str) -> io::Result<Store> {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let http = reqwest::Client::builder()
+            .pool_max_idle_per_host(64)
+            .pool_idle_timeout(Duration::from_secs(300))
+            .tcp_nodelay(true)
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(20))
+            .build()
+            .map_err(e)?;
+        let up = reqwest::Client::builder().pool_idle_timeout(Duration::from_secs(120)).tcp_nodelay(true).connect_timeout(Duration::from_secs(10)).build().map_err(e)?;
+        let base = base.trim_end_matches('/').to_string();
+        let rest = base.split_once("://").ok_or_else(|| e("the bucket address needs http:// or https://"))?.1;
+        let (host, path) = rest.split_once('/').map_or((rest, String::new()), |(h, p)| (h, format!("/{p}")));
+        // A file with two lines, key id and secret, that only its owner can read.
+        let key = match std::env::var_os("ATTIC_KEY_FILE") {
+            None => None,
+            Some(f) => {
+                use std::os::unix::fs::PermissionsExt;
+                if std::fs::metadata(&f)?.permissions().mode() & 0o077 != 0 {
+                    return Err(e("other users can read the key file; run chmod 600 on it"));
+                }
+                let t = std::fs::read_to_string(&f)?;
+                let mut l = t.lines().map(|l| l.trim().to_string());
+                match (l.next(), l.next()) {
+                    (Some(id), Some(secret)) if !id.is_empty() && !secret.is_empty() => Some(Key { id, secret }),
+                    _ => return Err(e("the key file needs the key id on line 1 and the secret on line 2")),
+                }
+            }
+        };
+        if key.is_some() && !base.starts_with("https://") && !host.starts_with("127.0.0.1:") {
+            return Err(e("a signed bucket address must use https"));
+        }
+        Ok(Store { http, up, host: host.into(), path, base, key, region: std::env::var("ATTIC_REGION").unwrap_or("auto".into()), usual: 100_000.into(), again: 0.into(), gets: 0.into(), bytes: 0.into() })
+    }
+
+    pub fn address(&self) -> &str {
+        &self.base
+    }
+
+    /// Adds the signature (AWS version 4). Object names here are plain letters, digits and slashes, so no escaping is needed.
+    fn sign(&self, method: &str, key: &str, range: Option<&str>, r: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let r = if let Some(v) = range { r.header("range", v) } else { r };
+        let Some(k) = &self.key else { return r };
+        let (day, time) = stamps(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs());
+        let (range_line, names) = match range {
+            Some(v) => (format!("range:{v}\n"), "host;range;x-amz-content-sha256;x-amz-date"),
+            None => (String::new(), "host;x-amz-content-sha256;x-amz-date"),
+        };
+        let canonical = format!("{method}\n{}/{key}\n\nhost:{}\n{range_line}x-amz-content-sha256:UNSIGNED-PAYLOAD\nx-amz-date:{time}\n\n{names}\nUNSIGNED-PAYLOAD", self.path, self.host);
+        let scope = format!("{day}/{}/s3/aws4_request", self.region);
+        let text = format!("AWS4-HMAC-SHA256\n{time}\n{scope}\n{}", hex(digest::digest(&digest::SHA256, canonical.as_bytes()).as_ref()));
+        let mut mac = format!("AWS4{}", k.secret).into_bytes();
+        for part in [day.as_str(), self.region.as_str(), "s3", "aws4_request", &text] {
+            mac = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &mac), part.as_bytes()).as_ref().to_vec();
+        }
+        r.header("x-amz-date", time)
+            .header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
+            .header("authorization", format!("AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={names}, Signature={}", k.id, hex(&mac)))
+    }
+
+    /// Whether the bucket answers right now, in words for the status.
+    pub async fn reachable(&self) -> &'static str {
+        let ask = self.sign("GET", "index", Some("bytes=0-0"), self.http.get(format!("{}/index", self.base))).timeout(Duration::from_secs(4)).send().await;
+        match ask.map(|r| r.status().as_u16()) {
+            Ok(200..=299 | 404 | 416) => "connected",
+            Ok(401 | 403) => "the bucket refuses the key: it may have expired",
+            Ok(_) => "the bucket answers with an error, trying again",
+            Err(_) => "no connection to the bucket, trying again",
+        }
+    }
+    /// Opens connections ahead of time, so that the first reads after a pause do not wait for a handshake.
+    pub async fn warm(self: &std::sync::Arc<Self>, n: usize) {
+        let mut all = tokio::task::JoinSet::new();
+        for _ in 0..n {
+            let me = self.clone();
+            all.spawn(async move {
+                if let Ok(r) = me.range("index", 0, 1).await {
+                    let _ = r.bytes().await;
+                }
+            });
+        }
+        all.join_all().await;
+    }
+    /// Sends an object. With only_new, an object that is there already is an error of kind AlreadyExists.
+    pub async fn put(&self, key: &str, body: Vec<u8>, only_new: bool) -> io::Result<()> {
+        let body = Bytes::from(body);
+        // Long enough for a line of 1 Mbps.
+        let limit = Duration::from_secs(30 + body.len() as u64 / 100_000);
+        let mut last = None;
+        for i in 0..4u32 {
+            let mut r = self.sign("PUT", key, None, self.up.put(format!("{}/{key}", self.base))).timeout(limit);
+            if only_new {
+                r = r.header("if-none-match", "*");
+            }
+            match r.body(body.clone()).send().await {
+                Ok(r) if only_new && r.status().as_u16() == 412 => return Err(Error::new(io::ErrorKind::AlreadyExists, format!("{key} exists"))),
+                Ok(r) => match r.error_for_status() {
+                    Ok(_) => return Ok(()),
+                    Err(x) => last = Some(x),
+                },
+                Err(x) => last = Some(x),
+            }
+            tokio::time::sleep(Duration::from_millis(200 << i)).await;
+        }
+        Err(e(last.unwrap()))
+    }
+    /// A whole object. One that does not exist is an error of kind NotFound.
+    pub async fn get(&self, key: &str) -> io::Result<Bytes> {
+        self.gets.fetch_add(1, Relaxed);
+        let r = self.sign("GET", key, None, self.http.get(format!("{}/{key}", self.base))).send().await.map_err(e)?;
+        if r.status().as_u16() == 404 {
+            return Err(Error::new(io::ErrorKind::NotFound, format!("{key} does not exist")));
+        }
+        let b = r.error_for_status().map_err(e)?.bytes().await.map_err(e)?;
+        self.bytes.fetch_add(b.len() as u64, Relaxed);
+        Ok(b)
+    }
+    pub async fn delete(&self, key: &str) -> io::Result<()> {
+        self.sign("DELETE", key, None, self.up.delete(format!("{}/{key}", self.base))).timeout(Duration::from_secs(30))
+            .send().await.and_then(|r| r.error_for_status()).map(|_| ()).map_err(e)
+    }
+    /// One byte span of an object, as a stream so blocks can be used before the reply is complete.
+    ///
+    /// A reply that is much later than usual is asked for again, and the first answer wins.
+    pub async fn range(&self, key: &str, off: u64, len: u64) -> io::Result<reqwest::Response> {
+        let t = std::time::Instant::now();
+        let usual = self.usual.load(Relaxed);
+        let first = self.range_once(key, off, len);
+        tokio::pin!(first);
+        let late = Duration::from_micros((usual * 3).clamp(100_000, 1_000_000));
+        let r = match tokio::time::timeout(late, &mut first).await {
+            Ok(r) => r,
+            Err(_) => {
+                self.again.fetch_add(1, Relaxed);
+                let second = self.range_once(key, off, len);
+                tokio::pin!(second);
+                tokio::select! {
+                    r = &mut first => if r.is_ok() { r } else { second.await },
+                    r = &mut second => if r.is_ok() { r } else { first.await },
+                }
+            }
+        };
+        if r.is_ok() {
+            let took = t.elapsed().as_micros() as u64;
+            self.usual.store((usual * 7 + took.min(usual * 4)) / 8, Relaxed);
+        }
+        r
+    }
+    async fn range_once(&self, key: &str, off: u64, len: u64) -> io::Result<reqwest::Response> {
+        self.gets.fetch_add(1, Relaxed);
+        let span = format!("bytes={}-{}", off, off + len - 1);
+        let r = self.sign("GET", key, Some(&span), self.http.get(format!("{}/{key}", self.base)))
+            .send().await.and_then(|r| r.error_for_status()).map_err(e)?;
+        if r.status().as_u16() != 206 {
+            return Err(Error::other("the store ignored the byte range"));
+        }
+        Ok(r)
+    }
+}
