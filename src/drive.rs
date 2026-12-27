@@ -135,12 +135,12 @@ impl Drive {
         // Records since the last mark; the ones before it were in the log object under way.
         let mut cut = (HashSet::new(), HashSet::new(), HashSet::new());
         let mut state: HashMap<u32, (bool, bool)> = HashMap::new();
-        let mut locs: Vec<Loc> = vec![];
-        let set = |locs: &mut Vec<Loc>, b: u32, l: Loc| {
+        let mut locs: Vec<(Loc, Cuts)> = vec![];
+        let set = |locs: &mut Vec<(Loc, Cuts)>, b: u32, l: Loc| {
             if locs.len() <= b as usize {
-                locs.resize(b as usize + 1, Loc::default());
+                locs.resize(b as usize + 1, Default::default());
             }
-            locs[b as usize] = l;
+            locs[b as usize] = (l, Cuts::default());
         };
         let clean = Journal::read(dir, |r| {
             tree.apply(r);
@@ -155,6 +155,7 @@ impl Drive {
                         s.1 = false;
                     }
                 }
+                Rec::Cuts(b, c) => if let Some(x) = locs.get_mut(b as usize) { x.1 = c },
                 Rec::Seg(s, n) => {
                     if n == 0 { m.segs.remove(&s); } else { m.segs.insert(s, n); }
                     m.new_segs.insert(s);
@@ -218,6 +219,7 @@ impl Drive {
                         set(&mut locs, b, l);
                         next = next.max(b + 1);
                     }
+                    Rec::Cuts(b, c) => if let Some(x) = locs.get_mut(b as usize) { x.1 = c },
                     Rec::Seg(s, 0) => { m.segs.remove(&s); }
                     Rec::Seg(s, n) => { m.segs.insert(s, n); }
                     Rec::Count { drive, seq, seg, block } => (m.drive, m.seq, m.seg, next) = (drive, seq, m.seg.max(seg), next.max(block)),
@@ -249,7 +251,10 @@ impl Drive {
         let journal = Arc::new(if clean == Some(true) { Journal::resume(dir)? } else { Journal::later(dir)? });
         let mut cache = Cache::open(store.clone(), journal.clone(), dir, budget, learn, tokio::runtime::Handle::current())?;
         cache.next.store(next, Relaxed);
-        locs.iter().enumerate().filter(|x| x.1.clen > 0).for_each(|(b, l)| cache.at(b as u32).set_loc(*l));
+        locs.iter().enumerate().filter(|x| x.1.0.clen > 0).for_each(|(b, (l, c))| {
+            cache.at(b as u32).set_loc(*l);
+            cache.set_cuts(b as u32, *c);
+        });
         state.iter().for_each(|(&b, s)| cache.mark(b, s.0, s.1));
         cache.ready(&tree, clean == Some(true))?;
         for (b, at, data) in saved {
@@ -287,16 +292,15 @@ impl Drive {
         m.segs.iter().for_each(|(&s, &n)| Rec::Seg(s, n).put(&mut v));
         (0..t.nodes.len() as u32).filter(|&id| t.get(id).is_some()).for_each(|id| t.put_node(&mut v, id));
         for b in 0..next {
-            let l = self.cache.at(b).loc();
-            if l.clen > 0 {
-                Rec::Loc(b, l).put(&mut v);
+            if self.cache.at(b).loc().clen > 0 {
+                self.cache.put_place(b, &mut v);
             }
         }
         if local {
             Rec::Cut.put(&mut v);
             Rec::Sent.put(&mut v);
             m.nodes.iter().for_each(|&id| t.put_node(&mut v, id));
-            m.blocks.iter().for_each(|&b| Rec::Loc(b, self.cache.at(b).loc()).put(&mut v));
+            m.blocks.iter().for_each(|&b| self.cache.put_place(b, &mut v));
             m.new_segs.iter().for_each(|&s| Rec::Seg(s, m.segs.get(&s).copied().unwrap_or(0)).put(&mut v));
             for b in 0..next {
                 if self.cache.at(b).dirty.load(Acquire) != CLEAN {
@@ -352,12 +356,12 @@ impl Drive {
             }
             (len, Self::pieces(&t, &n, off, len))
         };
-        let here = p.iter().all(|&(b, at, l)| b == NONE || self.cache.has(b, at + l as u32));
+        let here = p.iter().all(|&(b, at, l)| b == NONE || self.cache.has(b, at, at + l as u32));
         if let Some(may) = may_fetch {
             if !here && !may() {
                 return Err(libc::EIO);
             }
-            p.iter().filter(|x| x.0 != NONE).for_each(|x| self.cache.touch(x.0));
+            p.iter().filter(|x| x.0 != NONE).for_each(|x| self.cache.touch(x.0, x.1, x.1 + x.2 as u32));
         }
         if !here {
             return Ok(None);
@@ -374,14 +378,14 @@ impl Drive {
     }
     /// Fetches a stretch of a file.
     pub async fn bring(&self, id: u32, off: u64, len: usize) -> Res<()> {
-        let want: Vec<(u32, u32)> = {
+        let want: Vec<(u32, u32, u32)> = {
             let t = self.tree.read().unwrap();
             let n = t.get(id).ok_or(libc::ENOENT)?;
             let len = (len as u64).min(n.size.saturating_sub(off)) as usize;
             if len == 0 {
                 return Ok(());
             }
-            Self::pieces(&t, n, off, len).into_iter().filter(|x| x.0 != NONE).map(|(b, at, l)| (b, at + l as u32)).collect()
+            Self::pieces(&t, n, off, len).into_iter().filter(|x| x.0 != NONE).map(|(b, at, l)| (b, at, at + l as u32)).collect()
         };
         if self.cache.ensure(&want).await { Ok(()) } else { Err(libc::EIO) }
     }
@@ -410,7 +414,7 @@ impl Drive {
         let mut data = vec![0u8; n.size as usize];
         if n.size > 0 {
             let _g = self.cache.guard.read().unwrap();
-            if !self.cache.has(n.first, n.aux + n.size as u32) {
+            if !self.cache.has(n.first, n.aux, n.aux + n.size as u32) {
                 return Ok(false);
             }
             self.cache.read(n.first, n.aux, &mut data).map_err(io_err)?;
@@ -530,11 +534,11 @@ impl Drive {
             }
         }
         // A block must be here completely before a part of it can change.
-        let want: Vec<(u32, u32)> = {
+        let want: Vec<(u32, u32, u32)> = {
             let t = self.tree.read().unwrap();
             let n = t.get(id).ok_or(libc::ENOENT)?;
             let (off, len) = if n.is_large() { (off, len) } else { (0, n.size as usize) };
-            Self::pieces(&t, n, off, len).into_iter().filter(|x| x.0 != NONE && x.2 > 0).map(|x| (x.0, u32::MAX)).collect()
+            Self::pieces(&t, n, off, len).into_iter().filter(|x| x.0 != NONE && x.2 > 0).map(|x| (x.0, 0, WHOLE)).collect()
         };
         if self.cache.ensure(&want).await { Ok(()) } else { Err(libc::EIO) }
     }
@@ -947,7 +951,7 @@ impl Drive {
     pub fn status(&self, line: &str) -> String {
         let c = &self.cache;
         let (files, mb) = (self.marks.lock().unwrap().nodes.len(), c.unsent.load(Relaxed));
-        format!("{line}\nchanges not sent: {mb} MB, {files} items\nkept on this PC: {} of {} MB\n", c.count.load(Relaxed), c.limit.load(Relaxed))
+        format!("{line}\nchanges not sent: {mb} MB, {files} items\nkept on this PC: {} of {} MB\n", c.held(), c.limit.load(Relaxed))
     }
     pub fn all_sent(&self) -> bool {
         self.cache.unsent.load(Relaxed) == 0 && self.marks.lock().unwrap().nodes.is_empty()
@@ -1110,7 +1114,7 @@ impl Drive {
         };
         let size = body.len() as u32;
         if let Err(x) = self.store.put(&format!("seg/{seg:08}"), body, false).await {
-            parts.iter().for_each(|&(b, _)| {
+            parts.iter().for_each(|&(b, ..)| {
                 self.cache.not_sent(b);
                 if self.is_packed(b) {
                     self.packs.lock().unwrap().sealed.push((b, vec![]));
@@ -1121,16 +1125,16 @@ impl Drive {
         let mut m = self.marks.lock().unwrap();
         m.segs.insert(seg, size);
         m.new_segs.insert(seg);
-        let done: Vec<(u32, Loc)> = parts.into_iter().map(|(b, l)| (b, Loc { seg, ..l })).filter(|&(b, l)| self.cache.was_sent(b, l)).collect();
+        let done: Vec<(u32, Loc, Cuts)> = parts.into_iter().map(|(b, l, c)| (b, Loc { seg, ..l }, c)).filter(|&(b, l, c)| self.cache.was_sent(b, l, c)).collect();
         m.blocks.extend(done.iter().map(|x| x.0));
         self.journal.add(|v| {
             Rec::Seg(seg, size).put(v);
-            done.iter().for_each(|&(b, l)| Rec::Loc(b, l).put(v));
+            done.iter().for_each(|&(b, l, c)| put_place(b, l, c, v));
         });
         Ok(())
     }
     /// Reads and compresses blocks for one object.
-    fn build(&self, blocks: &[u32]) -> (Vec<u8>, Vec<(u32, Loc)>) {
+    fn build(&self, blocks: &[u32]) -> (Vec<u8>, Vec<(u32, Loc, Cuts)>) {
         let (mut body, mut parts) = (vec![], vec![]);
         for &b in blocks {
             let x = self.cache.at(b);
@@ -1149,10 +1153,9 @@ impl Drive {
                 self.cache.not_sent(b);
                 continue;
             }
-            let c = zstd::bulk::compress(&raw, 3).unwrap_or_default();
-            let data = if !c.is_empty() && c.len() * 100 < raw.len() * 95 { &c } else { &raw };
-            parts.push((b, Loc { seg: 0, off: body.len() as u32, clen: data.len() as u32, rlen: raw.len() as u32 }));
-            body.extend_from_slice(data);
+            let (data, cuts) = squeeze(&raw);
+            parts.push((b, Loc { seg: 0, off: body.len() as u32, clen: data.len() as u32, rlen: raw.len() as u32 }, cuts));
+            body.extend_from_slice(&data);
         }
         (body, parts)
     }
@@ -1190,7 +1193,7 @@ impl Drive {
             Rec::Count { drive, seq, seg: m.seg, block: self.cache.next.load(Acquire) }.put(&mut v);
             m.new_segs.iter().for_each(|&s| Rec::Seg(s, m.segs.get(&s).copied().unwrap_or(0)).put(&mut v));
             nodes.iter().for_each(|&id| t.put_node(&mut v, id));
-            m.blocks.iter().for_each(|&b| Rec::Loc(b, self.cache.at(b).loc()).put(&mut v));
+            m.blocks.iter().for_each(|&b| self.cache.put_place(b, &mut v));
             m.nodes.clear();
             m.blocks.clear();
             m.new_segs.clear();
@@ -1291,6 +1294,7 @@ impl Drive {
         ids.into_iter().for_each(|id| { let _ = self.settle(id); });
         self.log_changed(None);
         self.cache.note_arrivals()?;
+        self.cache.save_pieces()?;
         self.cache.sync_all()?;
         self.cache.save_order()?;
         self.journal.compact(&self.everything(&self.tree.read().unwrap(), true))

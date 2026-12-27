@@ -266,6 +266,35 @@ pub struct Loc {
     pub rlen: u32,
 }
 
+/// A block is stored as pieces of this size, so that a few KB can be fetched without the rest of it.
+pub const PIECE: u32 = 128 << 10;
+/// The stored length of every piece. All zeros: the block is stored uncompressed, or as a single piece.
+pub type Cuts = [u32; 8];
+
+/// Compresses a block for the bucket.
+pub fn squeeze(raw: &[u8]) -> (Vec<u8>, Cuts) {
+    let whole = || (raw.to_vec(), Cuts::default());
+    let Ok(mut z) = zstd::bulk::Compressor::new(6) else { return whole() };
+    let pays = |n: usize, raw: usize| n * 100 < raw * 95;
+    let parts: Vec<&[u8]> = raw.chunks(PIECE as usize).collect();
+    // Photos, films and archives do not shrink. The first piece and the middle one tell.
+    let mut shrinks = |p: &[u8]| z.compress(p).is_ok_and(|c| pays(c.len(), p.len()));
+    if parts.is_empty() || !shrinks(parts[0]) && !shrinks(parts[parts.len() / 2]) {
+        return whole();
+    }
+    let (mut v, mut cuts) = (Vec::with_capacity(raw.len() / 2), Cuts::default());
+    for (i, p) in parts.iter().enumerate() {
+        let c = z.compress(p).unwrap_or_default();
+        let c = if c.is_empty() || c.len() >= p.len() { p } else { &c[..] };
+        cuts[i] = c.len() as u32;
+        v.extend_from_slice(c);
+    }
+    if !pays(v.len(), raw.len()) {
+        return whole();
+    }
+    (v, if parts.len() == 1 { Cuts::default() } else { cuts })
+}
+
 const NODE: u8 = 1;
 const DEAD: u8 = 2;
 const RUN: u8 = 3;
@@ -282,12 +311,16 @@ const SYNC: u8 = 12;
 const BOOT: u8 = 13;
 const DATA: u8 = 14;
 const SAVED: u8 = 15;
+// In the bucket too:
+const CUTS: u8 = 16;
 
 pub enum Rec<'a> {
     Node { id: u32, node: Node, name: &'a [u8] },
     Dead(u32),
     Run(u32, Run),
     Loc(u32, Loc),
+    /// Follows the Loc of a block that is stored in several pieces.
+    Cuts(u32, Cuts),
     /// An object with content and its size; size 0 means it was deleted.
     Seg(u32, u32),
     /// Which drive this is, the last log number, and the next free object and block numbers.
@@ -323,6 +356,10 @@ impl Rec<'_> {
             Rec::Dead(id) => w(DEAD, &[id]),
             Rec::Run(f, r) => w(RUN, &[f, r.k0, r.b0, r.count]),
             Rec::Loc(b, l) => w(LOC, &[b, l.seg, l.off, l.clen, l.rlen]),
+            Rec::Cuts(b, c) => {
+                w(CUTS, &[b]);
+                c.iter().for_each(|x| v.extend(x.to_le_bytes()));
+            }
             Rec::Seg(s, n) => w(SEG, &[s, n]),
             Rec::Count { drive, seq, seg, block } => w(COUNT, &[drive as u32, (drive >> 32) as u32, seq, seg, block]),
             Rec::Dirty(b) => w(DIRTY, &[b]),
@@ -342,7 +379,7 @@ impl Rec<'_> {
         while p < data.len() {
             let tag = data[p];
             p += 1;
-            let words = match tag { NODE => 4, DEAD | DIRTY | HERE | GONE => 1, RUN | BOOT => 4, LOC | COUNT => 5, SEG => 2, DATA => 3, CUT | SENT | SYNC | SAVED => 0, _ => return Err(bad()) };
+            let words = match tag { NODE => 4, DEAD | DIRTY | HERE | GONE => 1, RUN | BOOT => 4, LOC | COUNT => 5, SEG => 2, DATA => 3, CUTS => 9, CUT | SENT | SYNC | SAVED => 0, _ => return Err(bad()) };
             let s = data.get(p..p + words * 4).ok_or_else(bad)?;
             p += words * 4;
             let w = |i: usize| u32::from_le_bytes(s[i * 4..i * 4 + 4].try_into().unwrap());
@@ -364,6 +401,7 @@ impl Rec<'_> {
                 DEAD => Rec::Dead(w(0)),
                 RUN => Rec::Run(w(0), Run { k0: w(1), b0: w(2), count: w(3) }),
                 LOC => Rec::Loc(w(0), Loc { seg: w(1), off: w(2), clen: w(3), rlen: w(4) }),
+                CUTS => Rec::Cuts(w(0), std::array::from_fn(|i| w(i + 1))),
                 SEG => Rec::Seg(w(0), w(1)),
                 COUNT => Rec::Count { drive: w(0) as u64 | (w(1) as u64) << 32, seq: w(2), seg: w(3), block: w(4) },
                 DIRTY => Rec::Dirty(w(0)),
@@ -395,6 +433,14 @@ pub fn check(data: &[u8]) -> u64 {
     last[..c.remainder().len()].copy_from_slice(c.remainder());
     mix(u64::from_le_bytes(last));
     h ^ h >> 32
+}
+
+/// Where a block is stored, as records.
+pub fn put_place(b: u32, l: Loc, cuts: Cuts, v: &mut Vec<u8>) {
+    Rec::Loc(b, l).put(v);
+    if l.clen > 0 && cuts[0] != 0 {
+        Rec::Cuts(b, cuts).put(v);
+    }
 }
 
 const MAGIC: &[u8; 8] = b"ATTIC002";

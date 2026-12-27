@@ -11,7 +11,7 @@ W=$1; shift; ATTIC_BIN=${ATTIC_BIN:-$HERE/target/release/attic}
 RIV=${ATTIC_RIVALS:-$HOME/files/projects/attic/scratch/rivals}
 JFS=$RIV/jfs/juicefs; ZFS=$RIV/zfs/zerofs-linux-amd64-pgo; GEE=$RIV/geesefs-linux-amd64
 awsenv="AWS_ACCESS_KEY_ID=\$(sed -n 1p $KEY) AWS_SECRET_ACCESS_KEY=\$(sed -n 2p $KEY) AWS_REGION=auto"
-JOBS=${*:-list first serial1k parallel random random2 bighead bigfull bigseek warm}
+JOBS=${*:-list first serial1k parallel random random2 random32 bighead bigfull bigseek warm}
 M=$D/mnt-$W; C=$D/cache-$W
 [ $W = disk ] && M=$D/origin/plain
 mkdir -p $M
@@ -26,7 +26,7 @@ start() { # start [keep]
   stop
   mountpoint -q $M && { echo "old mount is still there, stopping"; exit 1; }
   if [ "$1" = learn ]; then # a second session: what was learned stays, all cached content goes
-    if [ $W = attic ]; then sudo find $C -mindepth 1 -maxdepth 1 ! -name order -exec rm -rf {} +; else sudo rm -rf $C; fi; elif [ "$1" != keep ]; then sudo rm -rf $C; fi
+    if [ $W = attic ]; then sudo find $C -mindepth 1 -maxdepth 1 ! -name reads -exec rm -rf {} +; else sudo rm -rf $C; fi; elif [ "$1" != keep ]; then sudo rm -rf $C; fi
   if [ $W = juicefs ]; then
     tmux new-session -d -s race-$W "export $awsenv; $JFS mount --no-usage-report ${LOAD:+--writeback} --cache-dir $C --cache-size 4096 --attr-cache 3600 --entry-cache 3600 --dir-entry-cache 3600 --readdir-cache --open-cache 3600 --max-uploads 50 sqlite3://$D/juicefs.db $M 2>&1 | tee -a $D/$W.log"
   elif [ $W = zerofs ]; then
@@ -58,7 +58,7 @@ E
   elif [ $W = geesefs ]; then
     tmux new-session -d -s race-$W "export $awsenv; $GEE -f --cache $C --memory-limit 1000 --entry-limit 200000 --stat-cache-ttl 1h --endpoint ${URL%/*} --region auto --list-type 2 ${URL##*/}:plain $M 2>&1 | tee -a $D/$W.log"
   elif [ $W = attic ]; then
-    tmux new-session -d -s race-$W "sudo ${KEY:+ATTIC_KEY_FILE=$KEY} ${ATTIC_TRACE:+ATTIC_TRACE=1} $PIN $ATTIC_BIN mount $URL/${ATTIC_PREFIX:-attic4} $M $C 4096 2>&1 | tee -a $D/$W.log"
+    tmux new-session -d -s race-$W "sudo ${KEY:+ATTIC_KEY_FILE=$KEY} ${ATTIC_TRACE:+ATTIC_TRACE=1} $PIN $ATTIC_BIN mount $URL/${ATTIC_PREFIX:-attic5} $M $C 4096 2>&1 | tee -a $D/$W.log"
   else
     tmux new-session -d -s race-$W "$(rcenv) rclone mount T:$RPATH $M --read-only --vfs-cache-mode full --vfs-cache-max-size 4G --cache-dir $C --dir-cache-time 1h --attr-timeout 1h --use-server-modtime --vfs-fast-fingerprint --vfs-read-chunk-size 4M --vfs-read-chunk-streams 8 --transfers 32 2>&1 | tee -a $D/$W.log"
   fi
@@ -86,6 +86,7 @@ for j in $JOBS; do case $j in
   parallel) start; t "10,000 small files, 32 at once" $CAP sh -c "cd $M && tr '\n' '\0' < $D/all.txt | xargs -0 -P32 -n16 cat"; rss ;;
   random) start; t "300 scattered files" serial $D/rnd.txt ;;
   random2) start; serial $D/rnd.txt >/dev/null; start learn; t "300 scattered files, second session" serial $D/rnd.txt ;;
+  random32) start; t "300 scattered files, 32 at once" $CAP sh -c "cd $M && tr '\n' '\0' < $D/rnd.txt | xargs -0 -P32 -n10 cat" ;;
   bighead) start; t "first 1 MB of a 512 MB file" head -c 1M $M/big.bin ;;
   bigfull) start; t "whole 512 MB file" cat $M/big.bin ; rss ;;
   bigseek) start; t "10 jumps inside the big file" seek ;;

@@ -289,7 +289,7 @@ impl Filesystem for Attic {
         };
         // The content of a small file is wanted right after the open, so start now.
         if n.is_packed() && (self.d.cache.present(n.first) || !uninvited(r)) {
-            self.d.cache.touch(n.first);
+            self.d.cache.touch(n.first, n.aux, n.aux + n.size as u32);
         }
         let (fh, flags, direct) = self.begin(i, &n, f.acc_mode() != OpenAccMode::O_RDONLY, &reply);
         match direct {
@@ -530,8 +530,8 @@ fn main() -> io::Result<()> {
             // Let an upload under way finish, but do not hold up a shutdown for it.
             let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), d.sending.lock()).await.map(|_| ()) });
             d.stop()?;
-            eprintln!("stopped: {} requests ({} asked twice), {} KB down, {} reads waited, {} blocks fetched, {} of them never used; {}",
-                store.gets.load(Relaxed), store.again.load(Relaxed), store.bytes.load(Relaxed) >> 10, d.cache.stalls.load(Relaxed), d.cache.fetched.load(Relaxed), d.cache.unused(), d.status("end").replace('\n', ", "));
+            eprintln!("stopped: {} requests ({} asked twice), {} KB down, {} reads waited, {} pieces and {} blocks fetched, {} of them never used; {}",
+                store.gets.load(Relaxed), store.again.load(Relaxed), store.bytes.load(Relaxed) >> 10, d.cache.stalls.load(Relaxed), d.cache.pieces.load(Relaxed), d.cache.fetched.load(Relaxed), d.cache.unused(), d.status("end").replace('\n', ", "));
             std::process::exit(0)
         }
         _ => {

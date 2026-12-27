@@ -16,20 +16,19 @@ struct Writer {
     store: Arc<Store>,
     seg: u32,
     buf: Vec<u8>,
-    blocks: Vec<Loc>,
+    blocks: Vec<(Loc, Cuts)>,
     segs: Vec<(u32, u32)>,
     up: JoinSet<io::Result<()>>,
 }
 
 impl Writer {
     async fn block(&mut self, raw: &[u8]) -> io::Result<u32> {
-        let c = zstd::bulk::compress(raw, 3)?;
-        let body: &[u8] = if c.len() * 100 < raw.len() * 95 { &c } else { raw };
+        let (body, cuts) = squeeze(raw);
         if self.buf.len() + body.len() > SEGMENT {
             self.flush().await?;
         }
-        self.blocks.push(Loc { seg: self.seg, off: self.buf.len() as u32, clen: body.len() as u32, rlen: raw.len() as u32 });
-        self.buf.extend_from_slice(body);
+        self.blocks.push((Loc { seg: self.seg, off: self.buf.len() as u32, clen: body.len() as u32, rlen: raw.len() as u32 }, cuts));
+        self.buf.extend_from_slice(&body);
         Ok(self.blocks.len() as u32 - 1)
     }
     async fn flush(&mut self) -> io::Result<()> {
@@ -135,10 +134,10 @@ pub async fn pack(src: &Path, store: Arc<Store>) -> io::Result<()> {
     Rec::Count { drive: u64::from_le_bytes(seed), seq: 0, seg: w.seg, block: w.blocks.len() as u32 }.put(&mut v);
     t.nodes[ROOT as usize].parent = ROOT;
     (0..t.nodes.len() as u32).for_each(|id| t.put_node(&mut v, id));
-    w.blocks.iter().enumerate().for_each(|(b, l)| Rec::Loc(b as u32, *l).put(&mut v));
+    w.blocks.iter().enumerate().for_each(|(b, (l, c))| put_place(b as u32, *l, *c, &mut v));
     w.segs.iter().for_each(|&(s, n)| Rec::Seg(s, n).put(&mut v));
     let enc = seal(&v)?;
-    let (stored, raw) = w.blocks.iter().fold((0u64, 0u64), |a, l| (a.0 + l.clen as u64, a.1 + l.rlen as u64));
+    let (stored, raw) = w.blocks.iter().fold((0u64, 0u64), |a, (l, _)| (a.0 + l.clen as u64, a.1 + l.rlen as u64));
     println!("{} items, {small_blocks} packed blocks, {} large blocks, {} MB became {} MB in {} objects, listing {} KB",
         t.nodes.len(), w.blocks.len() - small_blocks, raw >> 20, stored >> 20, w.seg, enc.len() >> 10);
     store.put("index", enc, true).await
