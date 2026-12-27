@@ -28,7 +28,8 @@ for i in range(900):
     d = os.urandom(200_000)
     fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC); os.write(fd, d); os.fsync(fd); os.close(fd)
     open(f"{w}/j{i % 40}.sum", "w").write(hashlib.sha256(d).hexdigest())
-    if i % 20 == 0: big = max(big, int(os.popen(f"sudo du -sk {w}/cache/journal*").read().split()[0]))
+    # The journal can be replaced by the next one between the two looks.
+    if i % 20 == 0: big = max(big, sum(int(x.split()[0]) for x in os.popen(f"sudo du -sk {w}/cache/journal* 2>/dev/null").read().splitlines()))
 print("largest journal seen:", big >> 10, "MB")
 E
 sleep 6; echo "journal after a rest: $(sudo du -sch $W/cache/journal* | tail -1)"

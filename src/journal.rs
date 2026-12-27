@@ -5,16 +5,20 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 
 pub struct Journal {
-    path: PathBuf,
+    dir: PathBuf,
+    /// Each commit of the list starts a new journal, with the next number.
+    number: AtomicU32,
     /// Records not yet written to the file.
     buf: Mutex<Vec<u8>>,
-    file: Mutex<File>,
+    /// None once the drive has stopped.
+    file: Mutex<Option<File>>,
     unsynced: AtomicBool,
-    /// Bytes in the file.
+    /// Bytes in the file, and how many of them are not content.
     pub size: AtomicU64,
+    pub notes: AtomicU64,
 }
 
 fn boot() -> u128 {
@@ -32,14 +36,9 @@ fn frame(f: &mut File, body: &[u8]) -> io::Result<()> {
 }
 
 impl Journal {
-    /// Reads the journal, if there is one, and calls f for each record that can be trusted.
-    /// Returns None when there is nothing, else whether the last stop was a clean one.
-    pub fn read(dir: &Path, mut f: impl FnMut(&Rec)) -> io::Result<Option<bool>> {
-        let data = match fs::read(dir.join("journal")) {
-            Ok(d) => d,
-            Err(x) if x.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(x) => return Err(x),
-        };
+    /// Reads journal number n and calls f for each record that can be trusted. Returns whether the last stop was a clean one.
+    pub fn read(dir: &Path, n: u32, mut f: impl FnMut(&Rec)) -> io::Result<bool> {
+        let data = fs::read(path(dir, n))?;
         let mut frames: Vec<&[u8]> = vec![];
         let mut p = 0;
         while let Some(h) = data.get(p..p + 12) {
@@ -72,33 +71,20 @@ impl Journal {
                 _ => {}
             })?;
         }
-        Ok(if frames.is_empty() { None } else { Some(last_boot.is_none() && p == data.len()) })
+        Ok(last_boot.is_none() && p == data.len())
     }
 
-    /// A journal that leaves the old file alone until compact() replaces it in one step.
-    pub fn later(dir: &Path) -> io::Result<Journal> {
-        let path = dir.join("journal");
-        let file = OpenOptions::new().create(true).write(true).truncate(true).open(path.with_extension("new"))?;
-        Ok(Journal { file: Mutex::new(file), path, buf: Default::default(), unsynced: false.into(), size: 0.into() })
-    }
-    fn fresh(path: &Path, all: &[u8]) -> io::Result<File> {
-        let new = path.with_extension("new");
-        let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&new)?;
-        frame(&mut f, all)?;
-        let mut v = vec![];
-        Rec::Sync.put(&mut v);
-        frame(&mut f, &v)?;
-        f.sync_all()?;
-        fs::rename(&new, path)?;
-        File::open(path.parent().unwrap())?.sync_all()?;
-        Ok(f)
-    }
-    /// Continues a journal after a clean stop.
-    pub fn resume(dir: &Path) -> io::Result<Journal> {
-        let path = dir.join("journal");
-        let j = Journal { file: Mutex::new(OpenOptions::new().append(true).open(&path)?), path, buf: Default::default(), unsynced: false.into(), size: 0.into() };
-        j.begin();
-        Ok(j)
+    /// Goes on with journal number n. Other ones are left over from a crash, or from a drive that was dropped.
+    pub fn open(dir: &Path, n: u32) -> io::Result<Journal> {
+        for f in fs::read_dir(dir)?.flatten() {
+            let name = f.file_name();
+            if name.to_string_lossy().starts_with("journal") && f.path() != path(dir, n) {
+                fs::remove_file(f.path())?;
+            }
+        }
+        // Number 0 is only written to until the list has its first commit.
+        let file = OpenOptions::new().append(true).create(n == 0).open(path(dir, n))?;
+        Ok(Journal { file: Mutex::new(Some(file)), number: n.into(), dir: dir.into(), buf: Default::default(), unsynced: false.into(), size: 0.into(), notes: 0.into() })
     }
     pub fn begin(&self) {
         self.add(|v| Rec::Boot(boot()).put(v));
@@ -120,7 +106,8 @@ impl Journal {
         drop(b);
         self.unsynced.store(true, Release);
         self.size.fetch_add(v.len() as u64, Relaxed);
-        frame(&mut f, &v)
+        self.notes.fetch_add(v.len() as u64, Relaxed);
+        frame(f.as_mut().ok_or_else(closed)?, &v)
     }
     pub fn idle(&self) -> bool {
         !self.unsynced.load(Acquire) && self.buf.lock().unwrap().is_empty()
@@ -139,19 +126,41 @@ impl Journal {
         let (mut v, mark) = content()?.map_or((vec![], Rec::Sync), |v| (v, Rec::Saved));
         mark.put(&mut v);
         self.size.fetch_add(v.len() as u64, Relaxed);
-        frame(&mut f, &v)?;
+        let f = f.as_mut().ok_or_else(closed)?;
+        frame(f, &v)?;
         f.sync_data()?;
         self.unsynced.store(false, Release);
         Ok(())
     }
 
-    /// Replaces the journal with a short one that says the same.
-    pub fn compact(&self, all: &[u8]) -> io::Result<()> {
+    /// Starts the next journal with these records, and has the list commit everything before it. The caller
+    /// makes sure that nothing changes meanwhile. end: this is a clean stop, and nothing may follow.
+    pub fn turn(&self, first: &[u8], end: bool, commit: impl FnOnce(u32) -> io::Result<()>) -> io::Result<()> {
+        // Holding the file keeps others from syncing until it is settled which journal counts.
         let mut f = self.file.lock().unwrap();
+        let old = self.number.load(Relaxed);
+        let new = path(&self.dir, old + 1);
+        let mut v = vec![];
+        Rec::Sync.put(&mut v);
+        let mut file = OpenOptions::new().create(true).write(true).truncate(true).open(&new)?;
+        frame(&mut file, first)?;
+        frame(&mut file, &v)?;
+        file.sync_all()?;
+        File::open(&self.dir)?.sync_all()?;
+        commit(old + 1)?;
         self.buf.lock().unwrap().clear();
-        *f = Self::fresh(&self.path, all)?;
+        *f = (!end).then_some(file);
+        self.number.store(old + 1, Relaxed);
         self.size.store(0, Relaxed);
+        self.notes.store(0, Relaxed);
         self.unsynced.store(false, Release);
-        Ok(())
+        fs::remove_file(path(&self.dir, old))
     }
+}
+
+fn path(dir: &Path, n: u32) -> PathBuf {
+    dir.join(format!("journal.{n}"))
+}
+fn closed() -> io::Error {
+    io::Error::other("the drive has stopped")
 }

@@ -2,6 +2,7 @@
 //! read is one pread, and the kernel's page cache does the job of a memory cache.
 //! Changed blocks live here too, until the uploader has sent them.
 use crate::journal::Journal;
+use crate::list::*;
 use crate::store::Store;
 use crate::tree::*;
 use futures_util::StreamExt;
@@ -27,10 +28,6 @@ pub const CLEAN: u8 = 0;
 pub const DIRTY: u8 = 1;
 pub const SENDING: u8 = 2;
 
-/// The key of a packed block, and of one whose file is gone.
-const PACKED: u32 = 0;
-const DEAD_KEY: u32 = u32::MAX;
-
 /// Most compressed bytes asked for in one request, so several requests share the line.
 const RUN_BYTES: u32 = 4 << 20;
 /// Most compressed bytes on their way at a time on a mere guess. More would hold up what a program waits for.
@@ -38,8 +35,6 @@ const BLIND: u32 = 2 << 20;
 const MAX_WINDOW: u32 = 32;
 /// Most blocks fetched ahead along the order of the last session.
 const REPLAY: usize = 48;
-/// Room for 64 TB of blocks. Only the part in use takes memory.
-const MAX_BLOCKS: usize = 1 << 26;
 
 /// As the end of a stretch: the block must be here completely.
 pub const WHOLE: u32 = u32::MAX;
@@ -58,21 +53,16 @@ enum How {
     Maybe,
 }
 
-/// Everything known about one block. All zeros is a valid, empty block.
+/// What this session knows about one block; where it is stored is in the list. All zeros is a valid, idle block.
 pub struct Block {
-    seg: AtomicU32,
-    off: AtomicU32,
-    clen: AtomicU32,
-    rlen: AtomicU32,
-    /// 0 for a packed block, else the first block number of its file plus one, and its place in that file.
-    key: AtomicU32,
-    k: AtomicU32,
     stamp: AtomicU32,
     /// Place in the order of the last sessions, plus one.
     turn: AtomicU32,
     /// Seconds since the start, plus one: last change, and last time it was sent.
     pub wrote: AtomicU32,
     pub sent: AtomicU32,
+    /// How far a packed block is filled, set when it is ready to be sent.
+    pub fill: AtomicU32,
     /// While the block is not here completely: the pieces that are here, and the ones on their way by themselves.
     parts: AtomicU16,
     coming: AtomicU16,
@@ -81,38 +71,6 @@ pub struct Block {
     state: AtomicU8,
     pub dirty: AtomicU8,
     used: AtomicU8,
-}
-
-impl Block {
-    pub fn loc(&self) -> Loc {
-        Loc { seg: self.seg.load(Relaxed), off: self.off.load(Relaxed), clen: self.clen.load(Relaxed), rlen: self.rlen.load(Relaxed) }
-    }
-    pub fn set_loc(&self, l: Loc) {
-        for (a, v) in [(&self.seg, l.seg), (&self.off, l.off), (&self.clen, l.clen), (&self.rlen, l.rlen)] {
-            a.store(v, Relaxed);
-        }
-    }
-}
-
-/// Memory for all blocks there could ever be, handed out by the kernel page by page as it is used.
-struct Table<T>(*mut T);
-unsafe impl<T> Send for Table<T> {}
-unsafe impl<T> Sync for Table<T> {}
-impl<T> Table<T> {
-    /// Only for types of which all zeros is a valid value, and that are atomic throughout.
-    fn new() -> io::Result<Table<T>> {
-        let len = MAX_BLOCKS * size_of::<T>();
-        let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0) };
-        if p == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(Table(p.cast())) }
-    }
-}
-impl<T> std::ops::Index<u32> for Table<T> {
-    type Output = T;
-    fn index(&self, b: u32) -> &T {
-        assert!((b as usize) < MAX_BLOCKS);
-        // Fresh pages are zero, which is valid, and every field is atomic.
-        unsafe { &*self.0.add(b as usize) }
-    }
 }
 
 struct Stream {
@@ -154,13 +112,12 @@ pub struct Cache {
     dir: PathBuf,
     small: File,
     large: Mutex<HashMap<u32, Arc<File>>>,
+    pub list: Arc<List>,
     t: Table<Block>,
-    /// The pieces of compressed blocks. Uncompressed ones take no memory here.
-    cuts: Table<[AtomicU32; 8]>,
+    /// Groups of blocks that this session had to do with, one bit each.
+    met: Table<AtomicU64>,
     /// Held to change the content of a block, so that a late piece never lands on newer content.
     land: [Mutex<()>; 64],
-    /// The next free block number.
-    pub next: AtomicU32,
     /// First uses in earlier sessions, newest session first.
     order: Vec<(u32, u16)>,
     clock: AtomicU32,
@@ -217,6 +174,23 @@ fn punch(f: &File, pos: u64, len: u64) {
     }
 }
 
+/// The stretches of a file that take space on the disk.
+fn filled(f: &File) -> io::Result<Vec<(u64, u64)>> {
+    let (mut v, mut at) = (vec![], 0i64);
+    loop {
+        let from = unsafe { libc::lseek(f.as_raw_fd(), at, libc::SEEK_DATA) };
+        if from < 0 {
+            let x = io::Error::last_os_error();
+            return if x.raw_os_error() == Some(libc::ENXIO) { Ok(v) } else { Err(x) };
+        }
+        at = unsafe { libc::lseek(f.as_raw_fd(), from, libc::SEEK_HOLE) };
+        if at < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        v.push((from as u64, at as u64));
+    }
+}
+
 /// Reads what is there; content past the end of the file is zeros.
 fn read_padded(f: &File, buf: &mut [u8], pos: u64) -> io::Result<()> {
     let mut n = 0;
@@ -259,11 +233,11 @@ fn unpack(l: Loc, i: u32, data: &[u8], raw: &mut Vec<u8>) -> io::Result<()> {
 
 impl Cache {
     /// Sets up an empty table. The caller then replays the listing into it and calls ready().
-    pub fn open(store: Arc<Store>, journal: Arc<Journal>, dir: &Path, budget: u64, learn: bool, rt: tokio::runtime::Handle) -> io::Result<Cache> {
+    pub fn open(store: Arc<Store>, journal: Arc<Journal>, list: Arc<List>, dir: &Path, budget: u64, learn: bool, rt: tokio::runtime::Handle) -> io::Result<Cache> {
         fs::create_dir_all(dir.join("f"))?;
         let small = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("small"))?;
         Ok(Cache {
-            store, journal, dir: dir.into(), small, large: Default::default(), t: Table::new()?, cuts: Table::new()?, land: std::array::from_fn(|_| Mutex::new(())), next: 0.into(), order: vec![],
+            store, journal, list, dir: dir.into(), small, large: Default::default(), t: Table::new(MAX_BLOCKS)?, met: Table::new(MAX_BLOCKS / GROUP as usize / 64)?, land: std::array::from_fn(|_| Mutex::new(())), order: vec![],
             clock: 1.into(), began: Instant::now(), waiters: Default::default(), predict: Default::default(), guard: RwLock::new(()), pinned: Default::default(),
             prefetch_slots: Arc::new(Semaphore::new(8)), small_slots: Arc::new(Semaphore::new(48)), rt, count: 0.into(), loose: 0.into(), blind: 0.into(), readers: 0.into(), lone: 0.into(), missed: 0.into(), budget: (budget / BLOCK).max(16) as u32, limit: ((budget / BLOCK).max(16) as u32).into(), low: false.into(), stuck: false.into(),
             evicting: false.into(), learn, unsent: 0.into(), waiting: Default::default(), arrived: Default::default(), written: Default::default(), doomed: Default::default(),
@@ -273,18 +247,25 @@ impl Cache {
     pub fn at(&self, b: u32) -> &Block {
         &self.t[b]
     }
-    pub fn set_cuts(&self, b: u32, c: Cuts) {
-        if c[0] != 0 || self.t[b].loc().clen < self.t[b].loc().rlen {
-            self.cuts[b].iter().zip(c).for_each(|(a, v)| a.store(v, Relaxed));
-        }
-    }
-    fn cuts(&self, b: u32, l: Loc) -> Cuts {
-        if l.clen < l.rlen { std::array::from_fn(|i| self.cuts[b][i].load(Relaxed)) } else { Cuts::default() }
-    }
     /// Where a block is stored, as records.
     pub fn put_place(&self, b: u32, v: &mut Vec<u8>) {
-        let l = self.t[b].loc();
-        put_place(b, l, self.cuts(b, l), v);
+        let p = self.list.place(b);
+        put_place(b, p.loc, p.cuts, v);
+    }
+    /// Before anything is noted about a block, so that met() finds it.
+    fn meet(&self, b: u32) {
+        let (w, bit) = (&self.met[b / GROUP / 64], 1 << (b / GROUP % 64));
+        if w.load(Relaxed) & bit == 0 {
+            w.fetch_or(bit, Relaxed);
+        }
+    }
+    /// All blocks that this session may know something about.
+    pub fn met(&self) -> impl Iterator<Item = u32> + '_ {
+        let next = self.list.next.load(Acquire);
+        (0..=next / GROUP / 64).flat_map(move |w| {
+            let bits = self.met[w].load(Relaxed);
+            (0..64).filter(move |i| bits >> i & 1 == 1).flat_map(move |i| (w * 64 + i) * GROUP..(w * 64 + i + 1) * GROUP)
+        })
     }
     /// What is here, in blocks.
     pub fn held(&self) -> u32 {
@@ -304,71 +285,64 @@ impl Cache {
 
     /// For the replay of the local journal.
     pub fn mark(&self, b: u32, here: bool, dirty: bool) {
+        self.meet(b);
         self.t[b].state.store(if here { PRESENT } else { ABSENT }, Relaxed);
         self.t[b].dirty.store(if dirty { DIRTY } else { CLEAN }, Relaxed);
     }
-    /// After the replay: works out what is really in use, and clears away leftovers of a crash.
-    pub fn ready(&mut self, tree: &Tree, clean: bool) -> io::Result<()> {
-        for (&first, (_, runs)) in &tree.runs {
-            runs.iter().for_each(|r| self.name_run(first, *r));
-        }
-        let mut packed = HashSet::new();
-        tree.nodes.iter().filter(|n| n.is_packed()).for_each(|n| { packed.insert(n.first); });
-        let next = self.next.load(Relaxed);
-        let mut gap: Option<(u32, u32)> = None;
-        for b in 0..next {
-            let x = &self.t[b];
-            let in_use = x.key.load(Relaxed) != 0 || packed.contains(&b);
-            if !in_use {
-                // Nothing in it is needed any more, and its object may be gone too.
-                self.mark(b, false, false);
-                x.set_loc(Loc::default());
+    /// After the replay: works out what of the marked blocks is really in use, and clears away leftovers of a crash.
+    pub fn ready(&mut self, marked: impl Iterator<Item = u32>, clean: bool) -> io::Result<()> {
+        for b in marked {
+            let (x, key) = (&self.t[b], self.list.place(b).key);
+            if key == DEAD_KEY {
+                self.mark(b, false, false); // nothing in it is needed any more
             }
             if x.dirty.load(Relaxed) == DIRTY {
                 self.unsent.fetch_add(1, Relaxed);
                 x.wrote.store(1, Relaxed);
-                if x.key.load(Relaxed) != 0 {
+                if key != PACKED {
                     self.waiting.get_mut().unwrap().push(b);
                 }
             }
             if self.present(b) {
                 self.count.fetch_add(1, Relaxed);
-            } else if !clean && x.key.load(Relaxed) == 0 {
-                match &mut gap {
-                    Some((_, end)) if *end == b => *end = b + 1,
-                    _ => {
-                        if let Some((a, e)) = gap.replace((b, b + 1)) {
-                            punch(&self.small, a as u64 * BLOCK, (e - a) as u64 * BLOCK);
+            }
+        }
+        if !clean {
+            // Only blocks that count as here may have content.
+            for (from, to) in filled(&self.small)? {
+                ((from / BLOCK) as u32..to.div_ceil(BLOCK) as u32).filter(|&b| !self.present(b)).for_each(|b| punch(&self.small, b as u64 * BLOCK, BLOCK));
+            }
+        }
+        for f in fs::read_dir(self.dir.join("f"))? {
+            let f = f?;
+            let first: u32 = f.file_name().to_str().and_then(|s| s.parse().ok()).unwrap_or(NONE);
+            let runs = self.list.runs(first);
+            if runs.is_empty() {
+                fs::remove_file(f.path())?;
+            } else if !clean {
+                let file = self.file(first)?;
+                for (from, to) in filled(&file)? {
+                    for k in (from / BLOCK) as u32..to.div_ceil(BLOCK) as u32 {
+                        if !runs.iter().any(|r| k >= r.k0 && k - r.k0 < r.count && self.present(r.b0 + k - r.k0)) {
+                            punch(&file, k as u64 * BLOCK, BLOCK);
                         }
                     }
                 }
             }
         }
-        if let Some((a, e)) = gap {
-            punch(&self.small, a as u64 * BLOCK, (e - a) as u64 * BLOCK);
-        }
-        for f in fs::read_dir(self.dir.join("f"))? {
-            let f = f?;
-            let key: Option<u32> = f.file_name().to_str().and_then(|s| s.parse().ok());
-            if !key.is_some_and(|k| tree.runs.contains_key(&k)) {
-                fs::remove_file(f.path())?;
-            } else if !clean {
-                let first = key.unwrap();
-                let file = self.file(first)?;
-                for r in &tree.runs[&first].1 {
-                    let blocks = (file.metadata()?.len().div_ceil(BLOCK) as u32).min(r.k0 + r.count);
-                    (r.k0..blocks).filter(|k| !self.present(r.b0 + k - r.k0)).for_each(|k| punch(&file, k as u64 * BLOCK, BLOCK));
-                }
-            }
-        }
+        let next = self.list.next.load(Relaxed);
         let word = |c: &[u8], i: usize| u32::from_le_bytes(c[i * 4..i * 4 + 4].try_into().unwrap());
         self.order = fs::read(self.dir.join("reads")).unwrap_or_default().chunks_exact(8).map(|c| (word(c, 0), word(c, 1) as u16)).filter(|x| x.0 < next).collect();
-        self.order.iter().enumerate().for_each(|(i, x)| self.t[x.0].turn.store(i as u32 + 1, Relaxed));
+        self.order.iter().enumerate().for_each(|(i, x)| {
+            self.meet(x.0);
+            self.t[x.0].turn.store(i as u32 + 1, Relaxed);
+        });
         let kept = self.dir.join("pieces");
         if clean {
             for c in fs::read(&kept).unwrap_or_default().chunks_exact(16) {
                 let (b, seg, off, parts) = (word(c, 0), word(c, 1), word(c, 2), word(c, 3) as u16);
-                let l = if b < next { self.t[b].loc() } else { continue };
+                let l = if b < next { self.list.place(b).loc } else { continue };
+                self.meet(b);
                 if l.clen > 0 && (l.seg, l.off) == (seg, off) && self.t[b].state.load(Relaxed) == ABSENT {
                     self.t[b].parts.store(parts, Relaxed);
                     self.loose.fetch_add(parts.count_ones(), Relaxed);
@@ -388,10 +362,10 @@ impl Cache {
         }
         let _g = self.guard.write().unwrap();
         let mut v = vec![];
-        for b in 0..self.next.load(Relaxed) {
-            let (x, l) = (&self.t[b], self.t[b].loc());
-            let parts = x.parts.load(Acquire);
+        for b in self.met() {
+            let parts = self.t[b].parts.load(Acquire);
             if parts != 0 && !self.present(b) {
+                let l = self.list.place(b).loc;
                 [b, l.seg, l.off, parts as u32].iter().for_each(|w| v.extend(w.to_le_bytes()));
             }
         }
@@ -403,7 +377,7 @@ impl Cache {
         let now = self.predict.lock().unwrap().now.clone();
         let mut seen = HashSet::new();
         let now = now.iter().map(|&b| (b, self.t[b].read.load(Relaxed)));
-        let v: Vec<u8> = now.chain(self.order.iter().copied()).filter(|x| self.t[x.0].key.load(Relaxed) != DEAD_KEY && seen.insert(x.0)).flat_map(|x| (x.0 as u64 | (x.1 as u64) << 32).to_le_bytes()).collect();
+        let v: Vec<u8> = now.chain(self.order.iter().copied()).filter(|x| seen.insert(x.0) && self.list.place(x.0).key != DEAD_KEY).flat_map(|x| (x.0 as u64 | (x.1 as u64) << 32).to_le_bytes()).collect();
         fs::write(self.dir.join("reads.new"), v)?;
         fs::rename(self.dir.join("reads.new"), self.dir.join("reads"))
     }
@@ -416,7 +390,7 @@ impl Cache {
     }
     pub fn explain(&self) {
         for (b, w) in self.waiters.lock().unwrap().iter().take(8) {
-            eprintln!("  block {b}: {} waiting, state {}, {:?}, free slots {}", w.len(), self.t[*b].state.load(Acquire), self.t[*b].loc(), self.prefetch_slots.available_permits());
+            eprintln!("  block {b}: {} waiting, state {}, {:?}, free slots {}", w.len(), self.t[*b].state.load(Acquire), self.list.place(*b).loc, self.prefetch_slots.available_permits());
         }
     }
     pub fn describe(&self, b: u32) -> String {
@@ -424,39 +398,27 @@ impl Cache {
             return "a hole".into();
         }
         let x = &self.t[b];
-        format!("block {b}: state {} dirty {} parts {:04x} coming {:04x} key {} {:?}", x.state.load(Relaxed), x.dirty.load(Relaxed), x.parts.load(Relaxed), x.coming.load(Relaxed), x.key.load(Relaxed), x.loc())
+        format!("block {b}: state {} dirty {} parts {:04x} coming {:04x} {:?}", x.state.load(Relaxed), x.dirty.load(Relaxed), x.parts.load(Relaxed), x.coming.load(Relaxed), self.list.place(b))
     }
     pub fn present(&self, b: u32) -> bool {
         self.t[b].state.load(Acquire) == PRESENT
     }
     /// Blocks that were fetched but never read.
     pub fn unused(&self) -> usize {
-        (0..self.next.load(Relaxed)).filter(|&b| self.t[b].used.load(Relaxed) == 1).count()
+        self.met().filter(|&b| self.t[b].used.load(Relaxed) == 1).count()
     }
 
     /// For a block of a large file: the first block number of the file, and the block's place in it.
     pub fn key_of(&self, b: u32) -> Option<(u32, u32)> {
-        match self.t[b].key.load(Acquire) {
-            PACKED => None,
-            key => Some((key - 1, self.t[b].k.load(Relaxed))),
+        match self.list.place(b) {
+            Place { key: PACKED, .. } => None,
+            p => Some((p.key - 1, p.k)),
         }
-    }
-    fn name_run(&self, first: u32, r: Run) {
-        for i in 0..r.count {
-            self.t[r.b0 + i].k.store(r.k0 + i, Relaxed);
-            self.t[r.b0 + i].key.store(first + 1, Release);
-        }
-    }
-    /// Block numbers for a large file, from its block k0 on. Without a first number, a new file starts here.
-    pub fn new_run(&self, first: Option<u32>, k0: u32, count: u32) -> (u32, Run) {
-        let b0 = self.next.fetch_add(count, AcqRel);
-        let (first, r) = (first.unwrap_or(b0), Run { k0, b0, count });
-        self.name_run(first, r);
-        (first, r)
     }
     /// A new, empty packed block, ready to be written.
     pub fn new_packed(&self) -> u32 {
-        let b = self.next.fetch_add(1, AcqRel);
+        let b = self.list.new_packed();
+        self.meet(b);
         self.t[b].state.store(PRESENT, Release);
         self.count.fetch_add(1, Relaxed);
         self.dirtied(b);
@@ -476,10 +438,10 @@ impl Cache {
         Ok(f)
     }
     fn place(&self, b: u32) -> io::Result<(Option<Arc<File>>, u64)> {
-        match self.t[b].key.load(Acquire) {
-            PACKED => Ok((None, b as u64 * BLOCK)),
-            DEAD_KEY => Err(io::Error::other("the file was deleted")),
-            key => Ok((Some(self.file(key - 1)?), self.t[b].k.load(Relaxed) as u64 * BLOCK)),
+        match self.list.place(b) {
+            Place { key: PACKED, .. } => Ok((None, b as u64 * BLOCK)),
+            Place { key: DEAD_KEY, .. } => Err(io::Error::other("the file was deleted")),
+            p => Ok((Some(self.file(p.key - 1)?), p.k as u64 * BLOCK)),
         }
     }
 
@@ -489,8 +451,8 @@ impl Cache {
     }
     /// The pieces that a stretch of a block sits in.
     fn need(&self, b: u32, at: u32, end: u32) -> u32 {
-        let l = self.t[b].loc();
-        let in_pieces = l.clen == l.rlen || self.cuts[b][0].load(Relaxed) != 0;
+        let Place { loc: l, cuts, .. } = self.list.place(b);
+        let in_pieces = l.clen == l.rlen || cuts[0] != 0;
         if end == WHOLE || l.clen == 0 || !in_pieces {
             return ALL;
         }
@@ -506,9 +468,10 @@ impl Cache {
     /// Changes part of a block. False when its other content must be fetched first.
     pub fn write(&self, b: u32, at: u32, data: &[u8]) -> io::Result<bool> {
         let x = &self.t[b];
+        self.meet(b);
         let _one = self.landing(b);
         if !self.present(b) {
-            let l = x.loc();
+            let l = self.list.place(b).loc;
             if l.clen > 0 && !(at == 0 && data.len() as u32 >= l.rlen) || x.state.compare_exchange(ABSENT, PRESENT, AcqRel, Acquire).is_err() {
                 return Ok(false);
             }
@@ -530,7 +493,7 @@ impl Cache {
         }
         self.dirtied(b);
         let mut w = self.written.lock().unwrap();
-        w.files.insert(match x.key.load(Relaxed) { PACKED => PACKED_FILE, key => key - 1 });
+        w.files.insert(self.key_of(b).map_or(PACKED_FILE, |x| x.0));
         if w.bytes <= SAVE_MAX {
             w.bytes += data.len() + 16;
             match w.pieces.last_mut() {
@@ -562,10 +525,20 @@ impl Cache {
             if was == CLEAN {
                 self.unsent.fetch_add(1, Relaxed);
             }
-            if x.key.load(Relaxed) != PACKED {
+            if self.key_of(b).is_some() {
                 self.waiting.lock().unwrap().push(b);
             }
         }
+    }
+    /// Has a block that did not change sent once more, to a new place. False when it is not here completely.
+    pub fn again(&self, b: u32) -> bool {
+        let _g = self.guard.read().unwrap();
+        let _one = self.landing(b);
+        let ok = self.present(b) && self.list.place(b).key != DEAD_KEY;
+        if ok {
+            self.dirtied(b);
+        }
+        ok
     }
     /// The block was sent as it is now. False when it changed in the meantime.
     pub fn was_sent(&self, b: u32, l: Loc, cuts: Cuts) -> bool {
@@ -574,8 +547,7 @@ impl Cache {
         if x.dirty.load(Acquire) != SENDING {
             return false;
         }
-        x.set_loc(l);
-        self.set_cuts(b, cuts);
+        self.list.set_loc(b, l, cuts);
         let ok = x.dirty.compare_exchange(SENDING, CLEAN, AcqRel, Acquire).is_ok();
         if ok {
             self.unsent.fetch_sub(1, Relaxed);
@@ -584,36 +556,38 @@ impl Cache {
     }
     pub fn not_sent(&self, b: u32) {
         let x = &self.t[b];
-        if x.dirty.compare_exchange(SENDING, DIRTY, AcqRel, Acquire).is_ok() && x.key.load(Relaxed) != PACKED {
+        if x.dirty.compare_exchange(SENDING, DIRTY, AcqRel, Acquire).is_ok() && self.key_of(b).is_some() {
             self.waiting.lock().unwrap().push(b);
         }
     }
 
-    /// Forgets blocks whose content nobody needs any more. Large blocks can then be used again as empty ones
-    /// (after a file was cut short), unless their file is gone for good.
-    pub fn forget(&self, blocks: impl Iterator<Item = u32>, for_good: bool) {
+    /// Forgets blocks whose content nobody needs any more. gone: the large file they belonged to, when it was
+    /// deleted. Without it, they are the end of a file that was cut short, or packed blocks without files.
+    pub fn forget(&self, blocks: &[u32], gone: Option<u32>) {
         let _g = self.guard.write().unwrap();
-        let mut key = PACKED;
-        for b in blocks {
+        for &b in blocks {
             let x = &self.t[b];
-            if for_good && x.key.load(Relaxed) != PACKED {
-                key = x.key.swap(DEAD_KEY, AcqRel);
-            } else if (self.present(b) || x.parts.load(Acquire) != 0) && let Ok((f, pos)) = self.place(b) {
+            if gone.is_none() && (self.present(b) || x.parts.load(Acquire) != 0) && let Ok((f, pos)) = self.place(b) {
                 punch(f.as_deref().unwrap_or(&self.small), pos, BLOCK);
             }
-            self.no_parts(b);
-            if x.state.swap(ABSENT, AcqRel) == PRESENT {
+            if x.parts.load(Acquire) != 0 {
+                self.no_parts(b);
+            }
+            // Only written when needed, because a large file can have many blocks that were never used.
+            if x.state.load(Acquire) != ABSENT && x.state.swap(ABSENT, AcqRel) == PRESENT {
                 self.count.fetch_sub(1, Relaxed);
             }
-            if x.dirty.swap(CLEAN, AcqRel) != CLEAN {
+            if x.dirty.load(Acquire) != CLEAN && x.dirty.swap(CLEAN, AcqRel) != CLEAN {
                 self.unsent.fetch_sub(1, Relaxed);
             }
-            x.set_loc(Loc::default());
         }
-        if key != PACKED && key != DEAD_KEY {
-            self.large.lock().unwrap().remove(&(key - 1));
-            self.written.lock().unwrap().files.remove(&(key - 1));
-            self.doomed.lock().unwrap().push(key - 1);
+        match gone {
+            None => self.list.clear(blocks),
+            Some(first) => {
+                self.large.lock().unwrap().remove(&first);
+                self.written.lock().unwrap().files.remove(&first);
+                self.doomed.lock().unwrap().push(first);
+            }
         }
     }
 
@@ -655,7 +629,7 @@ impl Cache {
         for (b, at, len) in pieces {
             buf.resize(len as usize, 0);
             // A block of a deleted file has no place any more.
-            if self.t[b].key.load(Acquire) != DEAD_KEY && self.read(b, at, &mut buf).is_ok() {
+            if self.read(b, at, &mut buf).is_ok() {
                 Rec::Data { b, at, data: &buf }.put(&mut v);
             }
         }
@@ -697,6 +671,7 @@ impl Cache {
 
     /// Notes that a program reads a stretch of a block. Fetches it if needed, and what is likely to follow.
     pub fn touch(self: &Arc<Self>, b: u32, at: u32, end: u32) {
+        self.meet(b);
         let x = &self.t[b];
         x.stamp.store(self.clock.fetch_add(1, Relaxed), Relaxed);
         let first_use = x.used.swap(2, Relaxed) != 2;
@@ -723,12 +698,15 @@ impl Cache {
         }
         let mut near: Vec<u32> = if missing || first_use { vec![b] } else { vec![] };
         let (mut far, mut far_how): (Vec<(u32, u16)>, How) = (vec![], How::Maybe);
-        let key = x.key.load(Relaxed);
-        let next = self.next.load(Relaxed);
+        let here = self.list.place(b);
+        let key = here.key;
+        let next = self.list.next.load(Relaxed);
         // Reading ahead stays inside the file, or among the packed blocks, until a program went past that.
         let goes_on = |to: u32, cross: bool| (b + 1..=to).take_while(|&n| {
-            let k = self.t[n].key.load(Relaxed);
-            n < next && (k == key || cross && k != DEAD_KEY) && self.t[n].clen.load(Relaxed) > 0
+            n < next && {
+                let p = self.list.place(n);
+                (p.key == key || cross && p.key != DEAD_KEY) && p.loc.clen > 0
+            }
         }).last().unwrap_or(b);
         {
             let mut p = self.predict.lock().unwrap();
@@ -758,7 +736,7 @@ impl Cache {
                     if on_track {
                         far_how = How::Sure;
                     }
-                    far.extend(self.order[turn as usize..].iter().take(p.ahead).filter(|n| self.t[n.0].clen.load(Relaxed) > 0));
+                    far.extend(self.order[turn as usize..].iter().take(p.ahead).filter(|n| self.list.place(n.0).loc.clen > 0));
                     if few(self.order[at as usize].1) {
                         near.clear(); // last time these few pieces were all that was read
                     } else {
@@ -770,11 +748,11 @@ impl Cache {
                 Some(k) => {
                     let mut s = p.streams.remove(k);
                     if b > s.last {
-                        let was = &self.t[s.last];
-                        s.cross |= was.key.load(Relaxed) != key;
+                        let (was, place) = (&self.t[s.last], self.list.place(s.last));
+                        s.cross |= place.key != key;
                         // Among many scattered reads, one that lands here is mere chance. Someone who really goes
                         // through it all has read a good part of the block before.
-                        let through = alone || was.read.load(Relaxed).count_ones() * 2 >= was.rlen.load(Relaxed).div_ceil(PIECE);
+                        let through = alone || was.read.load(Relaxed).count_ones() * 2 >= place.loc.rlen.div_ceil(PIECE);
                         s.last = b;
                         if through {
                             how = How::Sure;
@@ -791,7 +769,7 @@ impl Cache {
                     p.streams.push(s);
                 }
                 None => {
-                    let to = if known || (key != PACKED && x.k.load(Relaxed) != 0) { b } else { goes_on(b + 2, false) };
+                    let to = if known || (key != PACKED && here.k != 0) { b } else { goes_on(b + 2, false) };
                     near.extend(b + 1..=to);
                     if p.streams.len() >= 16 {
                         p.streams.remove(0);
@@ -812,8 +790,9 @@ impl Cache {
     }
     /// Asks for single pieces of a block, unless all of it is on its way already.
     fn ask(self: &Arc<Self>, b: u32, want: u16) {
+        self.meet(b);
         let x = &self.t[b];
-        let l = x.loc();
+        let l = self.list.place(b).loc;
         if l.clen == 0 {
             return self.request(&[b], How::Now);
         }
@@ -866,10 +845,15 @@ impl Cache {
                 }
             });
         };
+        let mut end = Loc::default(); // of the block before
         for &b in want {
+            self.meet(b);
             let x = &self.t[b];
             let s = &x.state;
-            let l = x.loc();
+            if s.load(Acquire) == PRESENT {
+                continue;
+            }
+            let l = self.list.place(b).loc;
             if l.clen == 0 {
                 // Never sent, and not here: it holds only zeros, and so does its place in the file.
                 if s.compare_exchange(ABSENT, PRESENT, AcqRel, Acquire).is_ok() {
@@ -892,10 +876,8 @@ impl Cache {
             if how != How::Now {
                 let _ = x.used.compare_exchange(0, 1, Relaxed, Relaxed);
             }
-            let joins = run.last().is_some_and(|&last| {
-                let p = self.t[last].loc();
-                last + 1 == b && p.seg == l.seg && p.off + p.clen == l.off && bytes + l.clen <= RUN_BYTES
-            });
+            let joins = run.last().is_some_and(|&last| last + 1 == b && end.seg == l.seg && end.off + end.clen == l.off && bytes + l.clen <= RUN_BYTES);
+            end = l;
             if !joins {
                 go(&mut run, bytes);
                 bytes = 0;
@@ -908,14 +890,14 @@ impl Cache {
 
     /// Whether a block is still the one a fetch or an eviction began with. Ask with the guard held.
     fn unchanged(&self, b: u32, l: Loc) -> bool {
-        self.t[b].state.load(Acquire) == INFLIGHT && self.t[b].loc() == l
+        self.t[b].state.load(Acquire) == INFLIGHT && self.list.place(b).loc == l
     }
 
     async fn fetch(self: Arc<Self>, run: Vec<u32>) {
         // A file can be cut or deleted while its blocks are on their way. Those are then thrown away on arrival.
         let run: Vec<(u32, Loc)> = {
             let _g = self.guard.read().unwrap();
-            run.into_iter().map(|b| (b, self.t[b].loc())).filter(|&(b, l)| l.clen > 0 && self.unchanged(b, l)).collect()
+            run.into_iter().map(|b| (b, self.list.place(b).loc)).filter(|&(b, l)| l.clen > 0 && self.unchanged(b, l)).collect()
         };
         if run.is_empty() {
             return;
@@ -925,6 +907,10 @@ impl Cache {
         for attempt in 0..8u32 {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis((100 << attempt).min(10_000))).await;
+                let _g = self.guard.read().unwrap();
+                if !run[done..].iter().any(|&(b, l)| self.unchanged(b, l)) {
+                    break;
+                }
             }
             match self.fetch_once(&run, &mut done, Duration::from_secs(2 << attempt.min(4))).await {
                 Ok(()) => break,
@@ -953,7 +939,7 @@ impl Cache {
         let mut buf: Vec<u8> = Vec::with_capacity(first.clen as usize);
         while *done < run.len() {
             let (b, l) = run[*done];
-            let cuts = self.cuts(b, l);
+            let cuts = self.list.place(b).cuts;
             let (mut i, pieces) = (0, if l.clen == l.rlen || cuts[0] != 0 { l.rlen.div_ceil(PIECE) } else { 0 });
             while buf.len() < l.clen as usize {
                 let part = tokio::time::timeout(patience, body.next()).await.map_err(silent)?.ok_or_else(|| io::Error::other("the reply was cut short"))?.map_err(io::Error::other)?;
@@ -1002,7 +988,11 @@ impl Cache {
     /// False when the block is another one by now, or here completely.
     async fn pieces_once(&self, b: u32, l: Loc, i: u32, end: u32, patience: Duration) -> io::Result<bool> {
         let silent = |_| io::Error::other("no answer in time");
-        let cuts = self.cuts(b, l);
+        let place = self.list.place(b);
+        if place.loc != l {
+            return Ok(false);
+        }
+        let cuts = place.cuts;
         let (from, to) = (span(l, &cuts, i).0, span(l, &cuts, end - 1).1);
         if to > l.clen as usize {
             return Ok(false);
@@ -1028,7 +1018,7 @@ impl Cache {
     /// Puts one piece in its place. False when the block is another one by now, or here completely.
     fn land(&self, b: u32, l: Loc, i: u32, data: &[u8]) -> io::Result<bool> {
         let x = &self.t[b];
-        let same = || x.loc() == l && !self.present(b) && x.key.load(Acquire) != DEAD_KEY;
+        let same = || self.list.place(b).loc == l && !self.present(b);
         if !same() {
             return Ok(false);
         }
@@ -1049,6 +1039,10 @@ impl Cache {
     }
 
     fn keep(&self, b: u32, l: Loc, cuts: Cuts, data: Vec<u8>) -> io::Result<()> {
+        if !self.unchanged(b, l) {
+            self.wake(b, true);
+            return Ok(());
+        }
         let raw = if l.clen == l.rlen {
             data
         } else if cuts[0] == 0 {
@@ -1181,7 +1175,7 @@ impl Cache {
         // Counted in pieces, since many blocks are here only in part.
         let goal = self.held().saturating_sub(self.limit.load(Relaxed) / 10 * 9) * PIECES;
         let in_part = |b: u32| self.t[b].state.load(Acquire) == ABSENT && self.t[b].parts.load(Acquire) != 0;
-        let mut old: Vec<(u32, u32)> = (0..self.next.load(Relaxed)).filter(|&b| (self.present(b) || in_part(b)) && self.t[b].dirty.load(Acquire) == CLEAN).map(|b| (self.t[b].stamp.load(Relaxed), b)).collect();
+        let mut old: Vec<(u32, u32)> = self.met().filter(|&b| (self.present(b) || in_part(b)) && self.t[b].dirty.load(Acquire) == CLEAN).map(|b| (self.t[b].stamp.load(Relaxed), b)).collect();
         old.sort_unstable();
         let (mut gone, mut loose, mut sum) = (vec![], vec![], 0);
         {
@@ -1197,13 +1191,13 @@ impl Cache {
                     loose.push(b);
                     continue;
                 }
-                let key = x.key.load(Relaxed);
-                if key != PACKED && pinned.contains(&(key.wrapping_sub(1))) || x.dirty.load(Acquire) != CLEAN {
+                let place = self.list.place(b);
+                if place.key != PACKED && pinned.contains(&(place.key - 1)) || x.dirty.load(Acquire) != CLEAN {
                     continue;
                 }
                 if x.state.compare_exchange(PRESENT, INFLIGHT, AcqRel, Acquire).is_ok() {
                     sum += PIECES;
-                    gone.push((b, x.loc()));
+                    gone.push((b, place.loc));
                 }
             }
         }

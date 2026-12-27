@@ -10,6 +10,8 @@ if [ -n "$R2" ]; then URL=$R2/check-$(date +%s); K="ATTIC_KEY_FILE=$HOME/.config
 else URL=http://127.0.0.1:9123/bucket; pkill -f "^rclone serve s3 --addr 127.0.0.1:9123 .*$W/s3"; sleep .3
   tmux new-session -d -s attic-s3 "rclone serve s3 --addr 127.0.0.1:9123 --vfs-cache-mode off $W/s3 > $W/s3.log 2>&1"
   K=; sleep 1; fi
+# SMALL=1 makes the limits tiny, so that list commits, new listings and the removal of deleted content happen all the time.
+[ -n "$SMALL" ] && K="$K ATTIC_SMALL=1"
 up() { tmux new-session -d -s attic-check "sudo $K $BIN mount $URL $W/mnt $W/$1 $MB 2>&1 | tee -a $W/log"; for i in $(seq 100); do mountpoint -q $W/mnt && return; sleep .1; done; echo "did not mount"; tail -5 $W/log; end 1; }
 down() { sudo umount $W/mnt; for i in $(seq 300); do tmux has-session -t attic-check 2>/dev/null || return; sleep .1; done; echo "did not stop"; exit 1; }
 end() { sudo umount -l $W/mnt 2>/dev/null; pkill -f "^rclone serve s3 --addr 127.0.0.1:9123 .*$W/s3"; exit $1; }
