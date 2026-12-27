@@ -80,7 +80,7 @@ pub async fn pack(src: &Path, store: Arc<Store>) -> io::Result<()> {
         kids.sort_by(|a, b| a.file_name().as_bytes().cmp(b.file_name().as_bytes()));
         for k in kids {
             let md = k.metadata()?;
-            let kind = md.mode() & libc::S_IFMT;
+            let kind = md.mode() as libc::mode_t & libc::S_IFMT;
             if ![libc::S_IFREG, libc::S_IFDIR, libc::S_IFLNK].contains(&kind) {
                 continue;
             }

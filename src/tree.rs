@@ -29,8 +29,8 @@ pub struct Node {
 }
 
 impl Node {
-    pub fn kind(&self) -> u32 {
-        self.mode as u32 & libc::S_IFMT
+    pub fn kind(&self) -> libc::mode_t {
+        self.mode as libc::mode_t & libc::S_IFMT
     }
     pub fn is_dir(&self) -> bool {
         self.kind() == libc::S_IFDIR

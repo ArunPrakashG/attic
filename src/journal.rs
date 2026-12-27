@@ -23,7 +23,7 @@ pub struct Journal {
 
 fn boot() -> u128 {
     // The variable lets a test pretend that the PC was restarted.
-    let id = std::env::var("ATTIC_BOOT").or_else(|_| fs::read_to_string("/proc/sys/kernel/random/boot_id")).unwrap_or_default();
+    let id = std::env::var("ATTIC_BOOT").unwrap_or_else(|_| crate::os::boot());
     u128::from_str_radix(&id.trim().replace('-', ""), 16).unwrap_or(0)
 }
 

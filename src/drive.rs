@@ -111,7 +111,7 @@ impl Limits {
             return Limits { list_mb: 1, groups: 2, logs: 3, waste: 1 << 20, notes: 200 << 10, rest: 5 };
         }
         // A quarter of the memory goes to the places of blocks, 4 KiB for each 64 of them.
-        Limits { list_mb: list_mb - list_mb / 4, groups: (list_mb as usize) << 6, logs: 50, waste: 256 << 20, notes: 8 << 20, rest: 600 }
+        Limits { list_mb: list_mb - list_mb / 4, groups: (list_mb << 12) as usize / GROUP as usize, logs: 50, waste: 256 << 20, notes: 8 << 20, rest: 600 }
     }
 }
 /// Whether so little of a packed block is still in use that its files are better packed anew.
@@ -306,7 +306,8 @@ impl Drive {
         let t = self.tree.write().unwrap();
         t.save_all();
         self.cache.sync(true)?;
-        if end {
+        // The journal below says of all blocks here that they are safe, those just fetched among them.
+        if end || cfg!(target_os = "macos") {
             self.cache.sync_all()?;
         }
         // The new journal begins with what the list does not say: what is here, and what was not sent.
@@ -934,7 +935,7 @@ impl Drive {
                     self.changed.lock().unwrap().shrink_to_fit();
                     self.opens.lock().unwrap().shrink_to_fit();
                     self.often.lock().unwrap().shrink_to_fit();
-                    unsafe { libc::malloc_trim(0) };
+                    crate::os::give_back_memory();
                 }
                 before = seq;
             }

@@ -4,6 +4,7 @@
 use crate::journal::Journal;
 use crate::list::*;
 use crate::lock::{Mutex, MutexGuard, RwLock};
+use crate::os::punch;
 use crate::store::Store;
 use crate::tree::*;
 use futures_util::StreamExt;
@@ -169,12 +170,6 @@ pub struct Cache {
 
 const PACKED_FILE: u32 = NONE;
 
-fn punch(f: &File, pos: u64, len: u64) {
-    unsafe {
-        libc::fallocate(f.as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, pos as i64, len as i64);
-    }
-}
-
 /// The stretches of a file that take space on the disk.
 fn filled(f: &File) -> io::Result<Vec<(u64, u64)>> {
     let (mut v, mut at) = (vec![], 0i64);
@@ -237,6 +232,7 @@ impl Cache {
     pub fn open(store: Arc<Store>, journal: Arc<Journal>, list: Arc<List>, dir: &Path, budget: u64, learn: bool, rt: tokio::runtime::Handle) -> io::Result<Cache> {
         fs::create_dir_all(dir.join("f"))?;
         let small = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("small"))?;
+        crate::os::keep_sparse(&small);
         Ok(Cache {
             store, journal, list, dir: dir.into(), small, large: Default::default(), t: Table::new(MAX_BLOCKS)?, met: Table::new(MAX_BLOCKS / GROUP as usize / 64)?, land: std::array::from_fn(|_| Mutex::new(())), order: vec![],
             clock: 1.into(), began: Instant::now(), waiters: Default::default(), predict: Default::default(), guard: RwLock::new(()), pinned: Default::default(),
@@ -435,6 +431,7 @@ impl Cache {
             m.retain(|_, f| Arc::strong_count(f) > 1);
         }
         let f = Arc::new(OpenOptions::new().read(true).write(true).create(true).truncate(false).open(self.dir.join("f").join(first.to_string()))?);
+        crate::os::keep_sparse(&f);
         m.insert(first, f.clone());
         Ok(f)
     }
@@ -654,10 +651,7 @@ impl Cache {
     }
     /// Puts everything in this cache folder on the disk.
     pub fn sync_all(&self) -> io::Result<()> {
-        if unsafe { libc::syncfs(self.small.as_raw_fd()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        crate::os::sync_folder(&self.dir, &self.small)
     }
     pub fn note_arrivals(&self) -> io::Result<()> {
         let new = std::mem::take(&mut *self.arrived.lock().unwrap());
