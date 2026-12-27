@@ -3,6 +3,7 @@
 //! Changed blocks live here too, until the uploader has sent them.
 use crate::journal::Journal;
 use crate::list::*;
+use crate::lock::{Mutex, MutexGuard, RwLock};
 use crate::store::Store;
 use crate::tree::*;
 use futures_util::StreamExt;
@@ -13,7 +14,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering::*};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, oneshot};
 
@@ -271,7 +272,7 @@ impl Cache {
     pub fn held(&self) -> u32 {
         self.count.load(Relaxed) + self.loose.load(Relaxed) / PIECES
     }
-    fn landing(&self, b: u32) -> std::sync::MutexGuard<'_, ()> {
+    fn landing(&self, b: u32) -> MutexGuard<'_, ()> {
         self.land[b as usize % self.land.len()].lock().unwrap()
     }
     /// The block is here completely, or not at all any more. The caller holds landing() or the guard alone.

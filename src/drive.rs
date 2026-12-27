@@ -4,6 +4,7 @@
 use crate::cache::*;
 use crate::journal::Journal;
 use crate::list::*;
+use crate::lock::{Mutex, MutexGuard, RwLock};
 use crate::store::Store;
 use crate::tree::*;
 use futures_util::StreamExt;
@@ -12,7 +13,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Error, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinSet;
 
@@ -80,6 +81,8 @@ struct Marks {
     seq: u32,
     seg: u32,
     nodes: HashSet<u32>,
+    /// One of them that was not fully sent when somebody last looked.
+    waits_for: u32,
     blocks: HashSet<u32>,
     new_segs: HashSet<u32>,
     /// Counts every change, to see whether there was one.
@@ -883,11 +886,17 @@ impl Drive {
                 // Each time, a small file is written as a whole. One that is saved again and again, like a
                 // database, gets blocks of its own, where only the changed part is written.
                 let len = b.data.len() as u64;
-                let mut often = self.often.lock().unwrap();
-                let n = often.entry(id).or_default();
-                *n += 1;
-                if *n > 3 {
-                    often.remove(&id);
+                let enough = {
+                    let mut often = self.often.lock().unwrap();
+                    let n = often.entry(id).or_default();
+                    *n += 1;
+                    let enough = *n > 3;
+                    if enough {
+                        often.remove(&id);
+                    }
+                    enough
+                };
+                if enough {
                     self.grow_up(&mut bufs, id, len)?;
                 }
             }
@@ -963,6 +972,7 @@ impl Drive {
     pub async fn send(self: &Arc<Self>, hurry: bool) -> io::Result<bool> {
         let _one = self.sending.lock().await;
         let now = self.cache.seconds();
+        let asked = hurry;
         let hurry = hurry || self.cache.unsent.load(Relaxed) > self.cache.limit.load(Relaxed) / 3 || self.cache.full();
         let me = self.clone();
         let mut ready = tokio::task::spawn_blocking(move || me.seal_packs(now, hurry)).await.map_err(Error::other)??;
@@ -1004,7 +1014,7 @@ impl Drive {
         if let Some(x) = failed {
             return Err(x);
         }
-        Ok(self.commit(hurry).await? || any)
+        Ok(self.commit(asked).await? || any)
     }
     fn is_packed(&self, b: u32) -> bool {
         self.cache.key_of(b).is_none()
@@ -1031,11 +1041,10 @@ impl Drive {
             // Put the files in the order of the folders, because that is how programs read them later.
             let blocks: HashSet<u32> = unsorted.iter().copied().collect();
             let mut files: Vec<(Vec<u8>, u32)> = {
+                let ids: Vec<u32> = self.packs.lock().unwrap().sealed.iter().filter(|x| blocks.contains(&x.0)).flat_map(|x| &x.1).copied().collect();
                 let t = self.tree.read().unwrap();
-                let p = self.packs.lock().unwrap();
                 let mut dirs: HashMap<u32, Vec<u8>> = HashMap::new();
-                p.sealed.iter().filter(|x| blocks.contains(&x.0)).flat_map(|x| &x.1).filter(|&&id| t.get(id).is_some())
-                    .map(|&id| (path_of(&t, id, &mut dirs), id)).collect()
+                ids.into_iter().filter(|&id| t.get(id).is_some()).map(|id| (path_of(&t, id, &mut dirs), id)).collect()
             };
             files.sort_unstable();
             files.dedup();
@@ -1163,7 +1172,7 @@ impl Drive {
     /// the objects sent before are not part of the drive.
     async fn commit(&self, hurry: bool) -> io::Result<bool> {
         self.log_changed(None);
-        let (nodes, raw, late, seq, drive);
+        let (mut nodes, raw, late, seq, drive);
         {
             // Holding the tree keeps names and the journal still while the line is drawn.
             let bufs = self.bufs.lock().unwrap();
@@ -1178,12 +1187,18 @@ impl Drive {
             });
             // Files that are not fully sent wait for the next round, and with them the rest: a file
             // that replaces another must not lose the race against the deletion of the old one.
-            let held: HashSet<u32> = m.nodes.iter().copied().filter(unsent).collect();
             let since = self.cache.seconds() - self.last_commit.load(Relaxed).min(self.cache.seconds());
-            if !held.is_empty() && !hurry && since < 30 {
-                return Ok(false);
+            if !hurry && since < 30 {
+                // Going through all of them each time would take long after a million changes. One is enough to know.
+                let one = Some(m.waits_for).filter(|x| m.nodes.contains(x) && unsent(x)).or_else(|| m.nodes.iter().copied().find(unsent));
+                if let Some(x) = one {
+                    m.waits_for = x;
+                    return Ok(false);
+                }
             }
+            let held: HashSet<u32> = m.nodes.iter().copied().filter(unsent).collect();
             nodes = m.nodes.difference(&held).copied().collect::<Vec<_>>();
+            nodes.sort_unstable(); // the order of the list on the disk
             if nodes.is_empty() && m.blocks.is_empty() {
                 return Ok(false);
             }

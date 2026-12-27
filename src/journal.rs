@@ -1,10 +1,10 @@
 //! The local journal: every change to the drive, in order. It is what a restart reads,
 //! so changes that were not sent yet survive a crash.
+use crate::lock::Mutex;
 use crate::tree::{Rec, check};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 
 pub struct Journal {

@@ -13,7 +13,7 @@ else URL=http://127.0.0.1:9123/bucket; pkill -f "^rclone serve s3 --addr 127.0.0
 # SMALL=1 makes the limits tiny, so that list commits, new listings and the removal of deleted content happen all the time.
 [ -n "$SMALL" ] && K="$K ATTIC_SMALL=1"
 up() { tmux new-session -d -s attic-check "sudo $K $BIN mount $URL $W/mnt $W/$1 $MB 2>&1 | tee -a $W/log"; for i in $(seq 100); do mountpoint -q $W/mnt && return; sleep .1; done; echo "did not mount"; tail -5 $W/log; end 1; }
-down() { sudo umount $W/mnt; for i in $(seq 300); do tmux has-session -t attic-check 2>/dev/null || return; sleep .1; done; echo "did not stop"; exit 1; }
+down() { sudo umount $W/mnt; for i in $(seq 300); do tmux has-session -t "=attic-check" 2>/dev/null || return; sleep .1; done; echo "did not stop"; exit 1; }
 end() { sudo umount -l $W/mnt 2>/dev/null; pkill -f "^rclone serve s3 --addr 127.0.0.1:9123 .*$W/s3"; exit $1; }
 t() { python3 $HERE/bench/torture.py $W/mnt $W/plain "$@" || { echo "FAILED: $*"; tail -5 $W/log; end 1; }; }
 up cache
@@ -23,8 +23,8 @@ for r in $(seq $ROUNDS); do
     1) echo "- clean restart"; down; up cache ;;
     2) echo "- killed"; sleep .5; sudo pkill -9 -f "^$BIN mount $URL"; sudo umount -l $W/mnt; sleep .5; up cache ;;
     3) echo "- stopped by a signal while a file is open, as at shutdown"; exec 9>>$W/mnt/held; echo "round $r" >&9; echo "round $r" >>$W/plain/held
-       sudo pkill -TERM -f "^$BIN mount $URL"; for i in $(seq 300); do tmux has-session -t attic-check 2>/dev/null || break; sleep .1; done
-       tmux has-session -t attic-check 2>/dev/null && { echo "did not stop on the signal"; end 1; }; exec 9>&-; sudo umount -l $W/mnt; up cache ;;
+       sudo pkill -TERM -f "^$BIN mount $URL"; for i in $(seq 300); do tmux has-session -t "=attic-check" 2>/dev/null || break; sleep .1; done
+       tmux has-session -t "=attic-check" 2>/dev/null && { echo "did not stop on the signal"; end 1; }; exec 9>&-; sudo umount -l $W/mnt; up cache ;;
     0) echo "- all sent, then another PC with an empty cache"; sudo $BIN sync $W/cache; down; sudo rm -rf $W/cache; up cache ;;
   esac
   t 0 0 compare

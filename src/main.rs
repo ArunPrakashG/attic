@@ -2,10 +2,12 @@ mod cache;
 mod drive;
 mod journal;
 mod list;
+mod lock;
 mod pack;
 mod store;
 mod tree;
 
+use lock::Mutex;
 use drive::Drive;
 use fuser::*;
 use std::collections::HashMap;
@@ -14,7 +16,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tree::{BLOCK, NONE, Node, Tree};
 

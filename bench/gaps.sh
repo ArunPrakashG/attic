@@ -7,7 +7,7 @@ nos3() { pkill -f "^rclone serve s3 --addr 127.0.0.1:$PORT .*$W/s3"; }
 end() { sudo umount -l $M 2>/dev/null; nos3; sleep 1; sudo umount $W/img 2>/dev/null; exit $1; }
 fail() { echo "FAILED: $*"; tail -5 $W/log; end 1; }
 up() { tmux new-session -d -s attic-gaps "sudo $BIN mount $U $M $W/$1 $2 2>&1 | tee -a $W/log"; for i in $(seq 100); do mountpoint -q $M && return; sleep .1; done; fail "did not mount"; }
-down() { sudo umount $M || fail "busy"; for i in $(seq 300); do tmux has-session -t attic-gaps 2>/dev/null || return; sleep .1; done; fail "did not stop"; }
+down() { sudo umount $M || fail "busy"; for i in $(seq 300); do tmux has-session -t "=attic-gaps" 2>/dev/null || return; sleep .1; done; fail "did not stop"; }
 killed() { sudo pkill -9 -f "^$BIN mount $U"; sudo umount -l $M; sleep .5; }
 sudo umount -l $M 2>/dev/null; nos3; sudo umount $W/img 2>/dev/null; sudo rm -rf --one-file-system $W; mkdir -p $W/{mnt,s3/bucket,bin}; s3; up cache 512
 echo "== indexers"

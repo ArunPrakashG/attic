@@ -6,7 +6,7 @@ HERE=$(cd "$(dirname "$0")/.." && pwd)
 A=${ATTIC_BIN:-$HERE/target/release/attic}; D=${ATTIC_BENCH:-$HOME/.cache/attic-bench}; M=$D/mnt-w; C=$D/cache-w; S=attic-work
 export ATTIC_KEY_FILE=${ATTIC_KEY_FILE:-$HOME/.config/attic/r2.key}
 mkdir -p $M
-stop() { for i in 1 2 3 4 5; do mountpoint -q $M || break; sudo umount $M 2>/dev/null; sleep .5; done; for i in $(seq 100); do tmux has-session -t $S 2>/dev/null || return 0; sleep .1; done; tmux kill-session -t $S; }
+stop() { for i in 1 2 3 4 5; do mountpoint -q $M || break; sudo umount $M 2>/dev/null; sleep .5; done; for i in $(seq 100); do tmux has-session -t "=$S" 2>/dev/null || return 0; sleep .1; done; tmux kill-session -t "=$S"; }
 start() { stop; [ "$1" = learn ] && sudo find $C -mindepth 1 -maxdepth 1 ! -name reads -exec rm -rf {} + || sudo rm -rf $C
   tmux new-session -d -s $S "sudo ATTIC_KEY_FILE=$ATTIC_KEY_FILE $A mount $R2/${PREFIX:-work1} $M $C ${CACHE_MB:-5120} 2>&1 | tee -a $D/work.log"
   for i in $(seq 300); do mountpoint -q $M && return; sleep .1; done; echo "no mount"; exit 1; }

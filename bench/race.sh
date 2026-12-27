@@ -16,7 +16,7 @@ M=$D/mnt-$W; C=$D/cache-$W
 [ $W = disk ] && M=$D/origin/plain
 mkdir -p $M
 now() { date +%s.%N; }
-stop() { [ $W = disk ] && return; for i in 1 2 3 4 5; do mountpoint -q $M || break; sudo umount $M 2>/dev/null; sleep .5; done; for i in $(seq 50); do tmux has-session -t race-$W 2>/dev/null || break; sleep .1; done; tmux kill-session -t race-$W 2>/dev/null; tmux kill-session -t race-$W-m 2>/dev/null; true; }
+stop() { [ $W = disk ] && return; for i in 1 2 3 4 5; do mountpoint -q $M || break; sudo umount $M 2>/dev/null; sleep .5; done; for i in $(seq 50); do tmux has-session -t "=race-$W" 2>/dev/null || break; sleep .1; done; tmux kill-session -t "=race-$W" 2>/dev/null; tmux kill-session -t "=race-$W-m" 2>/dev/null; true; }
 rcenv() { # settings for rclone; the key is read inside the new shell, so it never shows in a process list
   if [ -n "$KEY" ]; then echo "RCLONE_CONFIG_T_TYPE=s3 RCLONE_CONFIG_T_PROVIDER=Cloudflare RCLONE_CONFIG_T_ENDPOINT=${URL%/*} RCLONE_CONFIG_T_ACCESS_KEY_ID=\$(sed -n 1p $KEY) RCLONE_CONFIG_T_SECRET_ACCESS_KEY=\$(sed -n 2p $KEY)"
   else echo "RCLONE_CONFIG_T_TYPE=s3 RCLONE_CONFIG_T_PROVIDER=Rclone RCLONE_CONFIG_T_ENDPOINT=$URL RCLONE_CONFIG_T_ACCESS_KEY_ID=x RCLONE_CONFIG_T_SECRET_ACCESS_KEY=x"; fi

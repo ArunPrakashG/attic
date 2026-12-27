@@ -2,13 +2,14 @@
 //! in use, up to a fixed limit, however many files there are. All changes since the last commit are in one
 //! open transaction. The journal has them too, so a crash loses nothing: the file falls back to the
 //! commit, and the journal that began with that commit is replayed.
+use crate::lock::{Mutex, MutexGuard};
 use crate::tree::*;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering::*, fence};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 /// The key of a packed block, and of one that belongs to nothing.
 pub const PACKED: u32 = 0;
@@ -19,7 +20,7 @@ pub const MAX_BLOCKS: usize = 1 << 31;
 /// Places are loaded for this many blocks at a time, which is one page of memory.
 pub const GROUP: u32 = 64;
 /// Files that were looked at lately.
-const NEAR: usize = 4096;
+const NEAR: usize = 8192;
 /// Most entries in one part of the listing in the bucket.
 const PART: usize = 16 << 10;
 
@@ -69,7 +70,8 @@ pub struct List {
     slots: Table<Slot>,
     version: Table<AtomicU32>,
     groups: usize,
-    near: Vec<Mutex<Option<(u32, Node)>>>,
+    /// Files used last, with their names. It only changes while db is held.
+    near: Vec<Mutex<Option<(u32, Node, Box<[u8]>)>>>,
     runs: Mutex<HashMap<u32, Arc<Vec<Run>>>>,
     /// The next free block number, and the next free file number. File numbers are not used again while
     /// the drive is mounted, because the kernel may still remember the old file.
@@ -176,23 +178,26 @@ impl List {
 
     // ---- files and folders ----
 
-    fn remember(&self, id: u32, n: Option<Node>) {
-        let mut s = self.near[id as usize % NEAR].lock().unwrap();
-        if n.is_some() || s.is_some_and(|x| x.0 == id) {
-            *s = n.map(|n| (id, n));
-        }
+    fn remember(&self, id: u32, n: &Node, name: &[u8]) {
+        *self.near[id as usize % NEAR].lock().unwrap() = Some((id, *n, name.into()));
+    }
+    fn forget(&self, id: u32) {
+        self.near[id as usize % NEAR].lock().unwrap().take_if(|x| x.0 == id);
+    }
+    fn near<T>(&self, id: u32, f: impl FnOnce(&Node, &[u8]) -> T) -> Option<T> {
+        self.near[id as usize % NEAR].lock().unwrap().as_ref().filter(|x| x.0 == id).map(|x| f(&x.1, &x.2))
     }
     pub fn get(&self, id: u32) -> Option<Node> {
-        if let Some((i, n)) = *self.near[id as usize % NEAR].lock().unwrap() && i == id {
-            return Some(n);
-        }
-        let db = self.db();
-        let n = db.node(id)?;
-        self.remember(id, Some(n)); // while the list is held, so that no older state is remembered
-        Some(n)
+        self.near(id, |n, _| *n).or_else(|| self.row(id).map(|x| x.0))
     }
     pub fn row(&self, id: u32) -> Option<(Node, Vec<u8>)> {
-        self.db().one(&format!("SELECT {NODE_COLS} FROM nodes WHERE id=?"), [id], |r| Ok((node(r)?, r.get(6)?)))
+        if let Some(x) = self.near(id, |n, name| (*n, name.to_vec())) {
+            return Some(x);
+        }
+        let db = self.db();
+        let x = db.one("SELECT parent, mode, first, aux, size, mtime, name FROM nodes WHERE id=?", [id], |r| Ok((node(r)?, r.get::<_, Vec<u8>>(6)?)))?;
+        self.remember(id, &x.0, &x.1); // while the list is held, so that no older state is remembered
+        Some(x)
     }
     pub fn lookup(&self, dir: u32, name: &[u8]) -> Option<u32> {
         self.db().one("SELECT id FROM nodes WHERE parent=? AND name=?", params![dir, name], |r| r.get(0)).filter(|&id| id != ROOT)
@@ -213,25 +218,31 @@ impl List {
         db.run("INSERT OR REPLACE INTO nodes VALUES(?, ?, ?, ?, ?, ?, ?, ?)", params![id, n.parent, n.mode, n.first, n.aux, n.size as i64, n.mtime, name]);
         self.items.fetch_add(1, Relaxed);
         self.units.fetch_add(units(n), Relaxed);
-        self.remember(id, Some(*n));
+        self.remember(id, n, name);
     }
     /// Everything but the name and the folder.
     pub fn update(&self, id: u32, n: &Node) {
         let db = self.db();
-        let Some(old) = db.node(id) else { return };
+        let Some(old) = self.near(id, |n, _| *n).or_else(|| db.node(id)) else { return };
+        let n = Node { parent: old.parent, ..*n };
+        if n == old {
+            return;
+        }
         db.run("UPDATE nodes SET mode=?, first=?, aux=?, size=?, mtime=? WHERE id=?", params![n.mode, n.first, n.aux, n.size as i64, n.mtime, id]);
-        self.units.fetch_add(units(n) - units(&old), Relaxed);
-        self.remember(id, Some(Node { parent: old.parent, ..*n }));
+        self.units.fetch_add(units(&n) - units(&old), Relaxed);
+        if let Some(x) = self.near[id as usize % NEAR].lock().unwrap().as_mut().filter(|x| x.0 == id) {
+            x.1 = n;
+        }
     }
     pub fn put_in(&self, id: u32, dir: u32, name: &[u8]) {
         let db = self.db();
         db.run("UPDATE nodes SET parent=?, name=? WHERE id=?", params![dir, name, id]);
-        self.remember(id, None);
+        self.forget(id);
     }
     pub fn detach(&self, id: u32) {
         let db = self.db();
         db.run("UPDATE nodes SET parent=? WHERE id=?", params![NONE, id]);
-        self.remember(id, None);
+        self.forget(id);
     }
     /// Takes out a file nobody uses any more. Returns the blocks a large file had.
     pub fn kill(&self, id: u32) -> Option<(u32, Vec<Run>)> {
@@ -243,7 +254,7 @@ impl List {
         db.run("DELETE FROM nodes WHERE id=?", [id]);
         self.items.fetch_sub(1, Relaxed);
         self.units.fetch_sub(units(&n), Relaxed);
-        self.remember(id, None);
+        self.forget(id);
         n.is_large().then(|| (n.first, self.drop_runs_in(db, n.first)))
     }
 

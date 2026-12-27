@@ -7,7 +7,7 @@ nos3() { pkill -f "^rclone serve s3 --addr 127.0.0.1:$PORT .*$W/s3"; }
 end() { sudo umount -l $M 2>/dev/null; nos3; exit $1; }
 fail() { echo "FAILED: $*"; tail -5 $W/log; end 1; }
 up() { tmux new-session -d -s attic-clean "sudo ATTIC_SMALL=1 $BIN mount $U $M $W/cache 256 2>&1 | tee -a $W/log"; for i in $(seq 100); do mountpoint -q $M && return; sleep .1; done; fail "did not mount"; }
-down() { sudo umount $M; for i in $(seq 600); do tmux has-session -t attic-clean 2>/dev/null || return; sleep .1; done; fail "did not stop"; }
+down() { sudo umount $M; for i in $(seq 600); do tmux has-session -t "=attic-clean" 2>/dev/null || return; sleep .1; done; fail "did not stop"; }
 size() { du -sm --apparent-size $W/s3/bucket | cut -f1; }
 sudo umount -l $M 2>/dev/null; nos3; sudo rm -rf --one-file-system $W; mkdir -p $W/{mnt,plain,s3/bucket}
 tmux new-session -d -s attic-s3c "rclone serve s3 --addr 127.0.0.1:$PORT --vfs-cache-mode off $W/s3 > $W/s3.log 2>&1"; sleep 1; up

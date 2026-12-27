@@ -2,9 +2,10 @@
 //! in the journal yet are kept here. The same small records describe the map everywhere: in the local journal,
 //! in the log objects that go to the bucket, and in the full listing. The last record about something wins.
 use crate::list::List;
+use crate::lock::Mutex;
 use std::collections::HashMap;
 use std::io::{self, Error, ErrorKind};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub const BLOCK: u64 = 1 << 20;
 /// Files up to this size are packed together; larger ones get blocks of their own.
@@ -14,7 +15,7 @@ pub const NONE: u32 = u32::MAX;
 const LARGE: u32 = u32::MAX;
 pub const ROOT: u32 = 0;
 
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Node {
     /// Type and permissions.
     pub mode: u16,

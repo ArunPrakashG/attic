@@ -15,3 +15,7 @@ rusqlite = { version = "0.44.0", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 zstd = "0.14.6"
+
+[features]
+# Stops the program when two threads could ever wait for each other. For the checks, not for use.
+lockcheck = []
