@@ -112,7 +112,7 @@ impl Attic {
                     let t = self.d.tree.read().unwrap();
                     (0..n.size.div_ceil(BLOCK) as u32).all(|k| t.block(n, k).is_some_and(|b| c.present(b)))
                 };
-                if all && let Ok(f) = c.file(n.first) && f.set_len(n.size).is_ok() {
+                if all && let Ok(f) = c.file(n.first) && f.set_len(n.size).is_ok() && c.show(n.first, &f).is_ok() {
                     o.backing = reply.open_backing(&*f).map_err(|x| eprintln!("direct reads are off: {x}")).ok().map(Arc::new);
                 }
                 if o.backing.is_none() {
@@ -490,6 +490,7 @@ fn main() -> io::Result<()> {
                     let r = sender.send(false).await;
                     let r = match r { Ok(false) => match sender.tidy().await { Ok(()) => sender.shorten().await.map(|_| false), Err(x) => Err(x) }, r => r };
                     sender.cache.stuck.store(r.is_err(), Relaxed);
+                    sender.cache.trim(); // what was just sent may go now
                     wait = match r {
                         Ok(true) => 0,
                         Ok(false) => 1,
@@ -532,6 +533,7 @@ fn main() -> io::Result<()> {
             c.acl = if uid == 0 { SessionACL::All } else { SessionACL::Owner };
             c.n_threads = Some(4);
             c.clone_fd = true;
+            let _ = d.cache.mount.set(std::fs::canonicalize(dir)?);
             fuser::mount(fs, dir, &c)?;
             // Let an upload under way finish, but do not hold up a shutdown for it.
             let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), d.sending.lock()).await.map(|_| ()) });

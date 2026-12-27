@@ -1267,7 +1267,9 @@ impl Drive {
                 let mut f = File::create(&new)?;
                 f.write_all(&tries)?;
                 f.sync_all()?;
-                fs::rename(&new, &path)
+                fs::rename(&new, &path)?;
+                // Until the folder is on the disk too, a power cut takes the note back, and then the log looks like someone else's.
+                File::open(&self.dir)?.sync_all()
             })?;
         }
         match self.store.put(&log_name(seq), seal(raw)?, true).await {
