@@ -2,7 +2,8 @@
 # Runs one contestant through the same jobs. Usage: race.sh attic|rclone|juicefs|zerofs|geesefs|disk [jobs...]
 # juicefs and zerofs have their own data formats: run the "load" job once first.
 # Every cold job starts with a new mount and an empty cache.
-D=${ATTIC_BENCH:-$HOME/.cache/attic-bench}
+. "$(dirname "$0")/place.sh"
+D=$B
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 URL=http://10.231.77.2:9000; KEY=; RPATH=plain
 # R2=https://<account>.r2.cloudflarestorage.com/<bucket> runs against a real bucket, with the key in ~/.config/attic/r2.key
@@ -16,7 +17,7 @@ M=$D/mnt-$W; C=$D/cache-$W
 [ $W = disk ] && M=$D/origin/plain
 mkdir -p $M
 now() { date +%s.%N; }
-stop() { [ $W = disk ] && return; for i in 1 2 3 4 5; do mountpoint -q $M || break; sudo umount $M 2>/dev/null; sleep .5; done; for i in $(seq 50); do tmux has-session -t race-$W 2>/dev/null || break; sleep .1; done; tmux kill-session -t race-$W 2>/dev/null; tmux kill-session -t race-$W-m 2>/dev/null; true; }
+stop() { [ $W = disk ] && return; for i in 1 2 3 4 5; do mountpoint -q $M || break; sudo umount $M 2>/dev/null; sleep .5; done; for i in $(seq 50); do tmux has-session -t "=race-$W" 2>/dev/null || break; sleep .1; done; tmux kill-session -t "=race-$W" 2>/dev/null; tmux kill-session -t "=race-$W-m" 2>/dev/null; true; }
 rcenv() { # settings for rclone; the key is read inside the new shell, so it never shows in a process list
   if [ -n "$KEY" ]; then echo "RCLONE_CONFIG_T_TYPE=s3 RCLONE_CONFIG_T_PROVIDER=Cloudflare RCLONE_CONFIG_T_ENDPOINT=${URL%/*} RCLONE_CONFIG_T_ACCESS_KEY_ID=\$(sed -n 1p $KEY) RCLONE_CONFIG_T_SECRET_ACCESS_KEY=\$(sed -n 2p $KEY)"
   else echo "RCLONE_CONFIG_T_TYPE=s3 RCLONE_CONFIG_T_PROVIDER=Rclone RCLONE_CONFIG_T_ENDPOINT=$URL RCLONE_CONFIG_T_ACCESS_KEY_ID=x RCLONE_CONFIG_T_SECRET_ACCESS_KEY=x"; fi

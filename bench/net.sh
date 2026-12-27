@@ -2,7 +2,8 @@
 # A test S3 server behind a fake long line. Usage: net.sh up <round trip ms> | down
 # Only traffic to 10.231.77.2 is slowed down.
 set -e
-D=${ATTIC_BENCH:-$HOME/.cache/attic-bench}
+. "$(dirname "$0")/place.sh"
+D=$B
 case "$1" in
 up)
   sudo ip netns add attic
@@ -20,7 +21,7 @@ up)
   sleep 2 ;;
 down)
   sudo pkill -f 'rclone serve s3 .*10.231.77.2:9000' || true
-  tmux kill-session -t attic-s3 2>/dev/null || true
+  tmux kill-session -t "=attic-s3" 2>/dev/null || true
   sudo ip link del attic0 2>/dev/null || true
   sudo ip netns del attic 2>/dev/null || true ;;
 esac

@@ -15,20 +15,30 @@ The key file has the key id on line 1 and the secret on line 2, and mode 600.
 - `fsync` means safe on this PC, not in the bucket.
 - The cache takes at most the given size, and less when the disk is nearly full: a twentieth of the disk (256 MB to 10 GB) stays free for other programs.
 - File indexers and thumbnail programs can read only what is on this PC already, so they do not download the whole drive.
+- The list of files takes at most about 60 MB of memory, however many files there are. `list=<MB>` after the cache size of `attic mount` changes that; 16 is enough for a million files, a little slower.
+- Space of deleted and replaced files in the bucket is freed in the background, once the drive has been quiet for a while.
 - One PC at a time. No hard links and no extended attributes.
 
 ## How it works
 
-- `tree.rs`, `drive.rs`: names and sizes are always in memory. Small files are packed together in 1 MiB blocks in the order of the folders, large files are cut into 1 MiB blocks. A block is compressed as pieces of 128 KiB, so that a few KB can be fetched without the rest.
+- `list.rs`: names, sizes and places are in an SQLite file on this PC, with a fixed amount of memory for the parts used last. A change goes into the list first and then into the journal; the list is committed when a new journal begins, so after a crash the journal repeats what the list does not have yet.
+- `tree.rs`, `drive.rs`: small files are packed together in 1 MiB blocks in the order of the folders, large files are cut into 1 MiB blocks. A block is compressed as pieces of 128 KiB, so that a few KB can be fetched without the rest.
 - `cache.rs`: what a program waits for is asked for alone, as pieces. Whole blocks and their neighbours follow as a guess: freely for one program that waits for one read at a time, sparingly when many reads wait at once, and further ahead only after most of the block before was read. The order in which files were first used is remembered and fetched ahead next time. A late request is asked twice.
-- `journal.rs`: every change goes into a journal on this PC first. The bucket gets data segments (`seg/`), then one log object (`log/`) that makes them part of the drive, and now and then a new full listing (`index`).
+- `journal.rs`: every change goes into a journal on this PC first. The bucket gets data segments (`seg/`), then one log object (`log/`) that makes them part of the drive, and now and then a new listing: `index` names the parts in `list/`, and only parts with changes are written again. When a segment holds mostly deleted content, what is left of it moves to a new one.
+- `lock.rs`: the locks. Built with `--features lockcheck`, the program stops as soon as two threads take locks in an order that could ever make them wait for each other.
 - `store.rs`: S3 requests and signatures. `main.rs`: the FUSE layer and the commands.
 
 ## Checks
 
-- `bench/check.sh`: thousands of random file operations compared with a plain folder, through restarts, kills and an empty cache. `R2=<bucket url>` uses a real bucket.
+They work in a disk image on the hard disk (`bench/place.sh`), to spare the SSD. Only for speed that counts, set `ATTIC_BENCH` to a folder on the SSD.
+
+Run them with a `lockcheck` build too (`ATTIC_BIN=<path>`), after every change to code that takes locks.
+
+- `bench/check.sh`: thousands of random file operations compared with a plain folder, through restarts, kills and an empty cache. `SMALL=1` makes every limit tiny, so that cleaning up and reloading happen all the time. `R2=<bucket url>` uses a real bucket.
+- `bench/clean.sh`: deleted content leaves the bucket, with kills at random moments.
+- `bench/readers.sh`: files that grow while others read them.
 - `bench/daily.sh`: git, SQLite, cargo, a dropped line, a power cut.
 - `bench/gaps.sh`: indexers, the journal's size, a full cache, a full disk.
-- `bench/many.sh`: memory and speed with a million files (about 70 bytes of memory per file).
+- `bench/many.sh`: memory and speed with a million files.
 - `bench/work.sh`: real commands (git, grep, python, a site build) on a big drive, each with an empty cache.
 - `bench/race.sh`: the same jobs for Attic, JuiceFS, ZeroFS, geesefs and rclone.

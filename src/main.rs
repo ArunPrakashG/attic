@@ -1,10 +1,13 @@
 mod cache;
 mod drive;
 mod journal;
+mod list;
+mod lock;
 mod pack;
 mod store;
 mod tree;
 
+use lock::Mutex;
 use drive::Drive;
 use fuser::*;
 use std::collections::HashMap;
@@ -13,10 +16,12 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tree::{BLOCK, NONE, Node, Tree};
 
+/// Memory for the list of files, in MB, unless the command says otherwise.
+const LIST_MB: u32 = 60;
 /// Every change goes through this program, so the kernel may remember what it was told.
 const FOREVER: Duration = Duration::from_secs(86400 * 365);
 /// Programs that read files on their own account. They may look at what is here, but do not make the drive fetch things.
@@ -67,7 +72,7 @@ impl Attic {
         }
     }
     fn found(&self, t: &Tree, i: u32) -> (FileAttr, Generation) {
-        (self.attr(i, &t.nodes[i as usize]), Generation(t.reused.get(&i).copied().unwrap_or(0)))
+        (self.attr(i, &t.get(i).unwrap_or_default()), Generation(0))
     }
     fn entry(&self, r: Result<u32, i32>, reply: ReplyEntry) {
         match r {
@@ -226,14 +231,15 @@ impl Filesystem for Attic {
     }
     fn opendir(&self, _r: &Request, ino: INodeNo, _f: OpenFlags, reply: ReplyOpen) {
         // The listing as it is now, so that deleting files while going through a folder skips nothing.
-        match self.d.tree.read().unwrap().kids(id(ino)) {
-            Some(k) => reply.opened(FileHandle(Arc::into_raw(k.clone()) as u64), FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE),
-            None => reply.error(Errno::ENOENT),
+        let t = self.d.tree.read().unwrap();
+        if !t.is_dir(id(ino)) {
+            return reply.error(Errno::ENOENT);
         }
+        reply.opened(FileHandle(Box::into_raw(Box::new(t.list.kids(id(ino)))) as u64), FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE)
     }
     fn releasedir(&self, _r: &Request, _i: INodeNo, fh: FileHandle, _f: OpenFlags, reply: ReplyEmpty) {
         // Made by into_raw in opendir, and released exactly once.
-        drop(unsafe { Arc::from_raw(fh.0 as *const Vec<u32>) });
+        drop(unsafe { Box::from_raw(fh.0 as *mut Vec<u32>) });
         reply.ok();
     }
     fn readdirplus(&self, _r: &Request, ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectoryPlus) {
@@ -241,19 +247,18 @@ impl Filesystem for Attic {
         let kids = unsafe { &*(fh.0 as *const Vec<u32>) };
         let t = self.d.tree.read().unwrap();
         for k in offset..kids.len() as u64 + 2 {
-            let (n, name): (u32, &[u8]) = match k {
-                0 => (i, b"."),
-                1 => (t.get(i).map(|d| d.parent).filter(|&p| p != NONE).unwrap_or(i), b".."),
-                _ => {
-                    let n = kids[k as usize - 2];
-                    if !t.get(n).is_some_and(|x| x.parent == i) {
-                        continue; // gone since the folder was opened
-                    }
-                    (n, t.name(n))
+            let (id, n, name) = match k {
+                0 => (i, t.get(i).unwrap_or_default(), b".".to_vec()),
+                1 => {
+                    let up = t.get(i).map(|d| d.parent).filter(|&p| p != NONE).unwrap_or(i);
+                    (up, t.get(up).unwrap_or_default(), b"..".to_vec())
+                }
+                _ => match t.row(kids[k as usize - 2]) {
+                    Some((n, name)) if n.parent == i => (kids[k as usize - 2], n, name),
+                    _ => continue, // gone since the folder was opened
                 }
             };
-            let (a, g) = self.found(&t, n);
-            if reply.add(k + 1, OsStr::from_bytes(name), &FOREVER, &a, g) {
+            if reply.add(k + 1, OsStr::from_bytes(&name), &FOREVER, &self.attr(id, &n), Generation(0)) {
                 break;
             }
         }
@@ -264,7 +269,7 @@ impl Filesystem for Attic {
         let t = self.d.tree.read().unwrap();
         for k in offset..kids.len() as u64 {
             let n = kids[k as usize];
-            if t.get(n).is_some_and(|x| x.parent == id(ino)) && reply.add(INodeNo(n as u64 + 1), k + 1, self.attr(n, &t.nodes[n as usize]).kind, OsStr::from_bytes(t.name(n))) {
+            if let Some((x, name)) = t.row(n) && x.parent == id(ino) && reply.add(INodeNo(n as u64 + 1), k + 1, self.attr(n, &x).kind, OsStr::from_bytes(&name)) {
                 break;
             }
         }
@@ -381,9 +386,9 @@ impl Filesystem for Attic {
     }
     fn statfs(&self, _r: &Request, _i: INodeNo, reply: ReplyStatfs) {
         let t = self.d.tree.read().unwrap();
-        let used = t.nodes.iter().map(|n| n.size.div_ceil(4096)).sum::<u64>();
+        let (used, items) = (t.list.units.load(Relaxed).max(0) as u64, t.list.items.load(Relaxed).max(0) as u64);
         let free = 1u64 << 30; // the bucket has no size limit, so show 4 TB free
-        reply.statfs(used + free, free, free, t.nodes.len() as u64, 1 << 30, 4096, 255, 4096);
+        reply.statfs(used + free, free, free, items, 1 << 30, 4096, 255, 4096);
     }
 }
 
@@ -463,7 +468,8 @@ fn main() -> io::Result<()> {
             let t = Instant::now();
             let store = Arc::new(store::Store::new(url)?);
             let budget = budget_mb.parse::<u64>().map_err(io::Error::other)? << 20;
-            let d = Arc::new(rt.block_on(Drive::open(store.clone(), Path::new(cache), budget, !opts.contains(&"nolearn")))?);
+            let list_mb = opts.iter().find_map(|o| o.strip_prefix("list=")).map_or(Ok(LIST_MB), |s| s.parse()).map_err(io::Error::other)?;
+            let d = Arc::new(rt.block_on(Drive::open(store.clone(), Path::new(cache), budget, !opts.contains(&"nolearn"), list_mb))?);
             let (warm, c) = (store.clone(), d.cache.clone());
             rt.spawn(async move {
                 // Keep a few connections open while the drive is in use.
@@ -511,7 +517,7 @@ fn main() -> io::Result<()> {
             let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
             let (me, group) = (var("SUDO_UID").unwrap_or(uid), var("SUDO_GID").unwrap_or(gid));
             listen(d.clone(), Path::new(cache), me, group, rt.handle().clone())?;
-            eprintln!("ready in {} ms, {} items", t.elapsed().as_millis(), d.tree.read().unwrap().nodes.len());
+            eprintln!("ready in {} ms, {} items", t.elapsed().as_millis(), d.cache.list.items.load(Relaxed));
             if std::env::var_os("ATTIC_TRACE").is_some() {
                 let c = d.cache.clone();
                 std::thread::spawn(move || loop {
@@ -535,7 +541,7 @@ fn main() -> io::Result<()> {
             std::process::exit(0)
         }
         _ => {
-            eprintln!("attic pack <folder> <bucket url>\nattic mount <bucket url> <mount point> <cache folder> <cache MB> [nolearn]\nattic status <cache folder>\nattic sync <cache folder>");
+            eprintln!("attic pack <folder> <bucket url>\nattic mount <bucket url> <mount point> <cache folder> <cache MB> [list=<MB of memory for the list of files>] [nolearn]\nattic status <cache folder>\nattic sync <cache folder>");
             std::process::exit(2)
         }
     }

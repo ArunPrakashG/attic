@@ -1,13 +1,14 @@
 #!/bin/bash
 # Rarer cases: indexers must not fetch, the journal shrinks again, more unsent data than the cache may hold.
 HERE=$(cd "$(dirname "$0")/.." && pwd); BIN=${ATTIC_BIN:-$HERE/target/release/attic}
-W=$HOME/.cache/attic-bench/gaps; PORT=9143; U=http://127.0.0.1:$PORT/bucket; M=$W/mnt
+. "$(dirname "$0")/place.sh"
+W=$B/gaps; PORT=9143; U=http://127.0.0.1:$PORT/bucket; M=$W/mnt
 s3() { tmux new-session -d -s attic-s3g "rclone serve s3 --addr 127.0.0.1:$PORT --vfs-cache-mode off $W/s3 > $W/s3.log 2>&1"; sleep 1; }
 nos3() { pkill -f "^rclone serve s3 --addr 127.0.0.1:$PORT .*$W/s3"; }
 end() { sudo umount -l $M 2>/dev/null; nos3; sleep 1; sudo umount $W/img 2>/dev/null; exit $1; }
 fail() { echo "FAILED: $*"; tail -5 $W/log; end 1; }
 up() { tmux new-session -d -s attic-gaps "sudo $BIN mount $U $M $W/$1 $2 2>&1 | tee -a $W/log"; for i in $(seq 100); do mountpoint -q $M && return; sleep .1; done; fail "did not mount"; }
-down() { sudo umount $M || fail "busy"; for i in $(seq 300); do tmux has-session -t attic-gaps 2>/dev/null || return; sleep .1; done; fail "did not stop"; }
+down() { sudo umount $M || fail "busy"; for i in $(seq 300); do tmux has-session -t "=attic-gaps" 2>/dev/null || return; sleep .1; done; fail "did not stop"; }
 killed() { sudo pkill -9 -f "^$BIN mount $U"; sudo umount -l $M; sleep .5; }
 sudo umount -l $M 2>/dev/null; nos3; sudo umount $W/img 2>/dev/null; sudo rm -rf --one-file-system $W; mkdir -p $W/{mnt,s3/bucket,bin}; s3; up cache 512
 echo "== indexers"
@@ -28,7 +29,8 @@ for i in range(900):
     d = os.urandom(200_000)
     fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC); os.write(fd, d); os.fsync(fd); os.close(fd)
     open(f"{w}/j{i % 40}.sum", "w").write(hashlib.sha256(d).hexdigest())
-    if i % 20 == 0: big = max(big, int(os.popen(f"sudo du -sk {w}/cache/journal*").read().split()[0]))
+    # The journal can be replaced by the next one between the two looks.
+    if i % 20 == 0: big = max(big, sum(int(x.split()[0]) for x in os.popen(f"sudo du -sk {w}/cache/journal* 2>/dev/null").read().splitlines()))
 print("largest journal seen:", big >> 10, "MB")
 E
 sleep 6; echo "journal after a rest: $(sudo du -sch $W/cache/journal* | tail -1)"
