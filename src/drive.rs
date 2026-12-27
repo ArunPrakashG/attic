@@ -287,6 +287,8 @@ impl Drive {
         if clean {
             journal.begin();
         } else {
+            // The old journal may have the only safe copy of what was saved just before the crash.
+            d.cache.sync_all()?;
             d.checkpoint(false)?;
         }
         Ok(d)
@@ -319,10 +321,12 @@ impl Drive {
             m.nodes.iter().chain(&m.going.0).for_each(|&id| t.put_node(&mut v, id));
             m.blocks.iter().chain(&m.going.1).for_each(|&b| self.cache.put_place(b, &mut v));
             m.new_segs.iter().chain(&m.going.2).for_each(|&s| Rec::Seg(s, t.list.seg_size(s)).put(&mut v));
+            // What was just fetched is noted later, once it is on the disk.
+            let new = if end { Default::default() } else { self.cache.unsafe_yet() };
             for b in self.cache.met() {
                 if self.cache.at(b).dirty.load(Acquire) != CLEAN {
                     Rec::Dirty(b).put(&mut v);
-                } else if self.cache.present(b) {
+                } else if self.cache.present(b) && !new.contains(&b) {
                     Rec::Here(b).put(&mut v);
                 }
             }

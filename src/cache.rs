@@ -157,8 +157,9 @@ pub struct Cache {
     /// Blocks changed and not sent, and the changed blocks of large files that wait for the uploader.
     pub unsent: AtomicU32,
     pub waiting: Mutex<Vec<u32>>,
-    /// Blocks that arrived and are not in the journal yet.
-    arrived: Mutex<Vec<u32>>,
+    /// Blocks that arrived and are not in the journal yet: a number for each arrival, and whether the content is on the disk.
+    arrived: Mutex<HashMap<u32, (u64, bool)>>,
+    arrivals: AtomicU64,
     written: Mutex<Written>,
     /// Content files of deleted files. They go once the journal has it that the file is gone.
     doomed: Mutex<Vec<u32>>,
@@ -241,7 +242,7 @@ impl Cache {
             store, journal, list, dir: dir.into(), small, large: Default::default(), t: Table::new(MAX_BLOCKS)?, met: Table::new(MAX_BLOCKS / GROUP as usize / 64)?, land: std::array::from_fn(|_| Mutex::new(())), order: vec![],
             clock: 1.into(), began: Instant::now(), waiters: Default::default(), predict: Default::default(), guard: RwLock::new(()), pinned: Default::default(),
             prefetch_slots: Arc::new(Semaphore::new(8)), small_slots: Arc::new(Semaphore::new(48)), rt, count: 0.into(), loose: 0.into(), blind: 0.into(), readers: 0.into(), lone: 0.into(), missed: 0.into(), budget: (budget / BLOCK).max(16) as u32, limit: ((budget / BLOCK).max(16) as u32).into(), low: false.into(), stuck: false.into(),
-            evicting: false.into(), learn, unsent: 0.into(), waiting: Default::default(), arrived: Default::default(), written: Default::default(), doomed: Default::default(),
+            evicting: false.into(), learn, unsent: 0.into(), waiting: Default::default(), arrived: Default::default(), arrivals: 0.into(), written: Default::default(), doomed: Default::default(),
             stalls: 0.into(), fetched: 0.into(), pieces: 0.into(),
         })
     }
@@ -481,6 +482,7 @@ impl Cache {
                 self.leave_room();
             }
         }
+        self.firm(b)?;
         // Marked before, so that a crash cannot leave a changed block that counts as clean, and
         // again after, in case the uploader read the block in between.
         self.dirtied(b);
@@ -507,6 +509,7 @@ impl Cache {
     /// Zeros the rest of a block that is here.
     pub fn cut(&self, b: u32, at: u32) -> io::Result<()> {
         let _one = self.landing(b);
+        self.firm(b)?;
         self.dirtied(b);
         let (f, pos) = self.place(b)?;
         punch(f.as_deref().unwrap_or(&self.small), pos + at as u64, BLOCK - at as u64);
@@ -535,7 +538,7 @@ impl Cache {
     pub fn again(&self, b: u32) -> bool {
         let _g = self.guard.read().unwrap();
         let _one = self.landing(b);
-        let ok = self.present(b) && self.list.place(b).key != DEAD_KEY;
+        let ok = self.present(b) && self.list.place(b).key != DEAD_KEY && self.firm(b).is_ok();
         if ok {
             self.dirtied(b);
         }
@@ -660,13 +663,35 @@ impl Cache {
         Ok(())
     }
     pub fn note_arrivals(&self) -> io::Result<()> {
-        let new = std::mem::take(&mut *self.arrived.lock().unwrap());
+        let new = self.arrived.lock().unwrap().clone();
         if new.is_empty() {
             return Ok(());
         }
         self.sync_all()?;
         let _g = self.guard.read().unwrap();
-        self.journal.add(|v| new.iter().filter(|&&b| self.present(b)).for_each(|&b| Rec::Here(b).put(v)));
+        // One that left and arrived again meanwhile waits for the next time.
+        let mut a = self.arrived.lock().unwrap();
+        let safe: Vec<u32> = new.into_iter().filter(|(b, n)| a.get(b).is_some_and(|x| x.0 == n.0)).map(|x| x.0).collect();
+        safe.iter().for_each(|b| { a.remove(b); });
+        self.journal.add(|v| safe.iter().filter(|&&b| self.present(b)).for_each(|&b| Rec::Here(b).put(v)));
+        Ok(())
+    }
+    /// Fetched blocks that may not be on the disk yet.
+    pub fn unsafe_yet(&self) -> HashSet<u32> {
+        self.arrived.lock().unwrap().iter().filter(|x| !x.1.1).map(|x| *x.0).collect()
+    }
+    /// Comes before a change to a block. After a power cut, a changed block counts as newer than the one in the
+    /// bucket and is sent again as a whole, so the rest of it must be on the disk first.
+    fn firm(&self, b: u32) -> io::Result<()> {
+        if self.t[b].dirty.load(Acquire) != CLEAN || self.arrived.lock().unwrap().get(&b).is_none_or(|x| x.1) {
+            return Ok(());
+        }
+        let file = self.key_of(b).map(|x| x.0);
+        let mut new = self.arrived.lock().unwrap().clone();
+        new.retain(|&b, x| !x.1 && self.key_of(b).map(|x| x.0) == file);
+        self.place(b)?.0.as_deref().unwrap_or(&self.small).sync_data()?;
+        let mut a = self.arrived.lock().unwrap();
+        new.iter().for_each(|(b, n)| if let Some(x) = a.get_mut(b) && x.0 == n.0 { x.1 = true });
         Ok(())
     }
 
@@ -1073,12 +1098,12 @@ impl Cache {
         self.fetched.fetch_add(1, Relaxed);
         let x = &self.t[b];
         x.stamp.store(self.clock.load(Relaxed), Relaxed);
+        self.arrived.lock().unwrap().insert(b, (self.arrivals.fetch_add(1, Relaxed), false)); // before it counts as here
         {
             let _one = self.landing(b);
             x.state.store(PRESENT, Release);
             self.no_parts(b);
         }
-        self.arrived.lock().unwrap().push(b);
         self.wake(b, true);
         Ok(())
     }
