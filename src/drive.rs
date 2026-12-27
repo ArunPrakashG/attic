@@ -10,7 +10,7 @@ use crate::tree::*;
 use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Error, ErrorKind};
+use std::io::{self, Error, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 use std::sync::Arc;
@@ -214,7 +214,12 @@ impl Drive {
                     }
                     Rec::Data { b, at, data } => saved.push((b, at, data.to_vec())),
                     Rec::Sync => saved.clear(),
-                    Rec::Cut => cut = (std::mem::take(&mut m.nodes), std::mem::take(&mut m.blocks), std::mem::take(&mut m.new_segs)),
+                    // A try that failed leaves its mark too, so what was before that one still counts.
+                    Rec::Cut => {
+                        cut.0.extend(std::mem::take(&mut m.nodes));
+                        cut.1.extend(std::mem::take(&mut m.blocks));
+                        cut.2.extend(std::mem::take(&mut m.new_segs));
+                    }
                     Rec::Sent => cut = Default::default(),
                     _ => {}
                 }
@@ -965,11 +970,13 @@ impl Drive {
 
     pub fn status(&self, line: &str) -> String {
         let c = &self.cache;
-        let (files, mb) = (self.marks.lock().unwrap().nodes.len(), c.unsent.load(Relaxed));
+        let mb = c.unsent.load(Relaxed);
+        let files = { let m = self.marks.lock().unwrap(); m.nodes.len() + m.going.0.len() };
         format!("{line}\nchanges not sent: {mb} MB, {files} items\nkept on this PC: {} of {} MB\n", c.held(), c.limit.load(Relaxed))
     }
     pub fn all_sent(&self) -> bool {
-        self.cache.unsent.load(Relaxed) == 0 && self.marks.lock().unwrap().nodes.is_empty()
+        let m = self.marks.lock().unwrap();
+        self.cache.unsent.load(Relaxed) == 0 && m.nodes.is_empty() && m.going.0.is_empty() && m.going.1.is_empty()
     }
 
     /// Sends what is ready. hurry: do not wait for files to rest. Returns whether anything was sent.
@@ -1212,7 +1219,7 @@ impl Drive {
             m.new_segs.iter().for_each(|&s| Rec::Seg(s, t.list.seg_size(s)).put(&mut v));
             nodes.iter().for_each(|&id| t.put_node(&mut v, id));
             m.blocks.iter().for_each(|&b| self.cache.put_place(b, &mut v));
-            m.nodes.clear();
+            m.nodes = held.clone(); // still to be sent, also when the drive stops while this one is on its way
             m.going = (nodes.clone(), m.blocks.drain().collect(), m.new_segs.drain().collect());
             self.journal.add(|v| Rec::Cut.put(v));
             (raw, late) = (v, held);
@@ -1220,14 +1227,17 @@ impl Drive {
         let r = self.send_log(seq, drive, &raw).await;
         let t = self.tree.read().unwrap();
         let mut m = self.marks.lock().unwrap();
-        m.nodes.extend(&late);
         let going = std::mem::take(&mut m.going);
-        if let Err(x) = r {
+        if !matches!(r, Ok(true)) {
             // Nothing is lost: it goes back on the list, and the journal has no mark that it arrived.
             m.nodes.extend(going.0);
             m.blocks.extend(going.1);
             m.new_segs.extend(going.2);
-            return Err(x);
+            r?;
+            // An earlier try had arrived. It may have had less in it, so all of this goes out once more, under the next number.
+            m.seq = seq;
+            self.journal.add(|v| Rec::Count { drive, seq, seg: m.seg, block: self.cache.list.next.load(Acquire) }.put(v));
+            return Ok(true);
         }
         t.list.changed(FILES, going.0.into_iter());
         t.list.changed(PLACES, going.1.into_iter());
@@ -1240,21 +1250,36 @@ impl Drive {
         });
         Ok(true)
     }
-    async fn send_log(&self, seq: u32, drive: u64, raw: &[u8]) -> io::Result<()> {
+    /// False when the bucket has an earlier try under this number instead, of which only the reply was lost.
+    async fn send_log(&self, seq: u32, drive: u64, raw: &[u8]) -> io::Result<bool> {
         // The journal must be safe first: the bucket may never know more than this PC.
         tokio::task::block_in_place(|| self.sync())?;
         let mut sum = check(raw).to_le_bytes().to_vec();
         sum.extend(seq.to_le_bytes());
-        fs::write(self.dir.join("sending"), &sum)?;
+        // All tries under this number, because any of them may turn out to have arrived.
+        let path = self.dir.join("sending");
+        let mut tries = fs::read(&path).unwrap_or_default();
+        if !tries.chunks(12).any(|c| c == sum) {
+            tries = tries.chunks_exact(12).filter(|c| c[8..] == sum[8..]).flatten().copied().collect();
+            tries.extend(&sum);
+            let new = self.dir.join("sending.new");
+            tokio::task::block_in_place(|| {
+                let mut f = File::create(&new)?;
+                f.write_all(&tries)?;
+                f.sync_all()?;
+                fs::rename(&new, &path)
+            })?;
+        }
         match self.store.put(&log_name(seq), seal(raw)?, true).await {
             Err(x) if x.kind() == ErrorKind::AlreadyExists => {
                 // Perhaps an earlier try did arrive and only its reply was lost.
-                if is_ours(&unseal(&self.store.get(&log_name(seq)).await?)?, drive, seq, &sum) {
-                    return Ok(());
+                let theirs = unseal(&self.store.get(&log_name(seq)).await?)?;
+                if is_ours(&theirs, drive, seq, &tries) {
+                    return Ok(is_ours(&theirs, drive, seq, &sum));
                 }
                 Err(Error::new(ErrorKind::AlreadyExists, "another computer changed this drive; changes here stay on this PC until that is sorted out"))
             }
-            r => r,
+            r => r.map(|_| true),
         }
     }
 
@@ -1530,7 +1555,8 @@ fn seq_of(raw: &[u8]) -> io::Result<u32> {
     Rec::each(raw, |r| if let Rec::Count { seq, .. } = r { n = seq })?;
     Ok(n)
 }
-/// Whether a log object is the one this PC was sending.
-fn is_ours(raw: &[u8], _drive: u64, seq: u32, sum: &[u8]) -> bool {
-    sum.len() == 12 && sum[..8] == check(raw).to_le_bytes() && sum[8..] == seq.to_le_bytes()
+/// Whether a log object is one that this PC was sending.
+fn is_ours(raw: &[u8], _drive: u64, seq: u32, tries: &[u8]) -> bool {
+    let sum = check(raw).to_le_bytes();
+    tries.chunks_exact(12).any(|c| c[..8] == sum && c[8..] == seq.to_le_bytes())
 }
