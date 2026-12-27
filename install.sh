@@ -31,5 +31,9 @@ WantedBy=multi-user.target
 E
 sudo systemctl daemon-reload
 sudo systemctl enable --now attic.service
+# Used space and cost in the sidebar of the file manager Folio.
+if command -v folio > /dev/null; then
+  P=${XDG_DATA_HOME:-$HOME/.local/share}/folio/plugins/attic; mkdir -p "$P"; install -m 644 "$HERE"/folio/{manifest.json,coin.svg} "$P"; install -m 755 "$HERE/folio/usage" "$P"
+fi
 sleep 2; systemctl --no-pager --lines=3 status attic.service || true
 echo "Status: sudo attic status $CACHE"

@@ -1,0 +1,6 @@
+{
+  "folio": 1,
+  "requires": ["attic", "jq"],
+  "poll": { "command": ["./usage"], "every": 30 },
+  "section": { "title": "Attic" }
+}

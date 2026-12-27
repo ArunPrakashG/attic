@@ -1,0 +1,58 @@
+#!/bin/bash
+# What the drive holds and costs, for the sidebar of Folio. With an argument (used, cost) it prints one
+# sentence about it instead, which Folio shows when the row is clicked.
+unit=/etc/systemd/system/attic.service
+[ -r $unit ] || { echo '{"items":[]}'; exit; }
+read -r url dir cache < <(sed -n 's/^ExecStart=.* mount "\([^"]*\)" "\([^"]*\)" "\([^"]*\)".*/\1 \2 \3/p' $unit)
+
+# The state of the drive, and its size: file blocks used and number of files and folders.
+state=$(timeout 6 attic status "$cache" 2>/dev/null)
+size=$(timeout 2 stat -f -c '%b %f %S %c' "$dir" 2>/dev/null)
+if [ -z "$state" ] || [ -z "$size" ] || ! mountpoint -q "$dir"; then
+  [ -n "$1" ] && { echo '{"error": "Attic is off."}'; exit; }
+  jq -nc --arg dir "$dir" '{items: [], places: [{path: $dir, status: "off", tone: "error"}]}'
+  exit
+fi
+read -r blocks free block items <<< "$size"
+used=$(((blocks - free) * block))
+
+# Cloudflare's 10 free GB are shared by all buckets, so the price needs the size of all of them. It is asked
+# for once an hour, with the account's own sign-in. Without it, the drive counts as the only bucket.
+known=${XDG_CACHE_HOME:-$HOME/.cache}/attic-usage; all=0
+if [[ $url == *.r2.cloudflarestorage.com/* ]]; then
+  if [ -z "$(find "$known" -mmin -60 2>/dev/null)" ]; then
+    account=${url#https://}; account=${account%%.*}
+    PATH=$PATH:$HOME/.local/share/mise/shims
+    now=$(CLOUDFLARE_ACCOUNT_ID=$account timeout 7 cf r2 buckets metrics list 2>/dev/null |
+      jq -e '[.standard, .infrequentAccess] | map(.published, .uploaded | .payloadSize + .metadataSize) | add' 2>/dev/null)
+    if [[ $now =~ ^[0-9]+$ ]]; then echo "$now" > "$known"; else touch "$known"; fi
+  fi
+  all=$(cat "$known" 2>/dev/null); all=${all:-0}
+fi
+
+jq -nc --arg ask "$1" --arg state "$state" --arg dir "$dir" --arg today "$(date +%F)" \
+  --argjson used $used --argjson all $all --argjson items $((items > 0 ? items - 1 : 0)) '
+  def size: if . >= 1e12 then "\(. / 1e10 | round / 100) TB" elif . >= 1e10 then "\(. / 1e9 | round) GB"
+    elif . >= 1e9 then "\(. / 1e8 | round / 10) GB" else "\(. / 1e6 | ceil) MB" end;
+  def cents: (. * 100 | round) as $c | "$\($c / 100 | floor).\($c % 100 | tostring | if length < 2 then "0" + . else . end)";
+  def money: if . == 0 then "$0" elif . < 0.01 then "under $0.01" else cents end;
+  ($state | split("\n")) as $lines
+  | ($lines[1] | capture("sent: (?<mb>[0-9]+) MB, (?<n>[0-9]+)") | map_values(tonumber)) as $left
+  | ($lines[2] | capture("PC: (?<now>[0-9]+) of (?<max>[0-9]+)") | map_values(tonumber * 1048576)) as $kept
+  | ($lines[0] == "connected") as $online
+  | (if $today < "2027-03-15" then 0.015 else 0.0185 end) as $rate
+  | ([$all, $used] | max) as $total
+  | (([$total / 1e9 - 10, 0] | max) * $rate) as $bill
+  | (if $total > 0 then $bill * $used / $total else 0 end) as $cost
+  | ($left.mb > 0 or $left.n > 0) as $sending
+  | if $ask == "used" then
+      {notice: "\($used | size) in \($items) \(if $items == 1 then "file" else "files and folders" end), \($kept.now | size) of it kept on this PC. \(
+        if $online | not then "Offline: " + $lines[0] + "." elif $sending then "Still uploading." else "Everything is uploaded." end)"}
+    elif $ask == "cost" then
+      {notice: "All your R2 buckets hold \($total | size). With 10 GB free that is about \($bill | money) a month, and Attic is \($cost | money) of it."}
+    else
+      {items: [
+        {id: "used", name: "\($used | size) used", icon: "drive", open: {run: ["./usage", "used"]}},
+        {id: "cost", name: "\($cost | money | sub("under "; "<"))/month", icon: "coin.svg", open: {run: ["./usage", "cost"]}}],
+       places: [{path: $dir} + (if $online | not then {status: "offline", tone: "warning"} elif $sending then {status: "uploading"} else {} end)]}
+    end'

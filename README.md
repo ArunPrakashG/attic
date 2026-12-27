@@ -29,6 +29,10 @@ The key file has the key id on line 1 and the secret on line 2, and mode 600.
 - `lock.rs`: the locks. Built with `--features lockcheck`, the program stops as soon as two threads take locks in an order that could ever make them wait for each other.
 - `store.rs`: S3 requests and signatures. `main.rs`: the FUSE layer and the commands.
 
+## In the file manager
+
+`folio/` is a plugin for Folio, installed by `install.sh`: used space and cost in the sidebar, and a word beside the folder while it uploads or is offline. The price covers storage in R2, with the 10 free GB shared by all buckets of the account; their total comes from the `cf` command once an hour.
+
 ## Checks
 
 They work in a disk image on the hard disk (`bench/place.sh`), to spare the SSD. Only for speed that counts, set `ATTIC_BENCH` to a folder on the SSD.
