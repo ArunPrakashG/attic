@@ -900,12 +900,28 @@ impl Drive {
     }
     /// Regular upkeep of the journal.
     pub fn keep(&self) {
-        let mut n = 0u32;
+        let (mut n, mut tidied, mut before) = (0u32, 0, 0);
         loop {
             std::thread::sleep(Duration::from_millis(200));
             n += 1;
             if n % 25 == 1 {
                 self.cache.leave_room();
+            }
+            // Once it has been quiet for ten seconds after some writing, give back the memory that it took.
+            if n % 50 == 0 {
+                let seq = self.marks.lock().unwrap().seq;
+                if seq != tidied && seq == before && self.all_sent() {
+                    tidied = seq;
+                    let mut m = self.marks.lock().unwrap();
+                    m.nodes.shrink_to_fit();
+                    m.blocks.shrink_to_fit();
+                    drop(m);
+                    self.changed.lock().unwrap().shrink_to_fit();
+                    self.opens.lock().unwrap().shrink_to_fit();
+                    self.often.lock().unwrap().shrink_to_fit();
+                    unsafe { libc::malloc_trim(0) };
+                }
+                before = seq;
             }
             self.log_changed(None);
             self.cache.trim();

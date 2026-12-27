@@ -447,6 +447,11 @@ fn listen(d: Arc<Drive>, cache: &Path, uid: u32, gid: u32, rt: tokio::runtime::H
 }
 
 fn main() -> io::Result<()> {
+    // Large buffers go back to the system as soon as they are free, and threads share their free memory.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 2 << 20);
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
     let _ = log::set_logger(&Stderr).map(|_| log::set_max_level(log::LevelFilter::Warn));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(3).enable_all().build()?;

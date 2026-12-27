@@ -29,4 +29,5 @@ The key file has the key id on line 1 and the secret on line 2, and mode 600.
 - `bench/check.sh`: thousands of random file operations compared with a plain folder, through restarts, kills and an empty cache. `R2=<bucket url>` uses a real bucket.
 - `bench/daily.sh`: git, SQLite, cargo, a dropped line, a power cut.
 - `bench/gaps.sh`: indexers, the journal's size, a full cache, a full disk.
+- `bench/many.sh`: memory and speed with a million files (about 70 bytes of memory per file).
 - `bench/race.sh`: the same jobs for Attic, JuiceFS, ZeroFS, geesefs and rclone.
