@@ -1,7 +1,8 @@
 #!/bin/bash
 # Rarer cases: indexers must not fetch, the journal shrinks again, more unsent data than the cache may hold.
 HERE=$(cd "$(dirname "$0")/.." && pwd); BIN=${ATTIC_BIN:-$HERE/target/release/attic}
-W=$HOME/.cache/attic-bench/gaps; PORT=9143; U=http://127.0.0.1:$PORT/bucket; M=$W/mnt
+. "$(dirname "$0")/place.sh"
+W=$B/gaps; PORT=9143; U=http://127.0.0.1:$PORT/bucket; M=$W/mnt
 s3() { tmux new-session -d -s attic-s3g "rclone serve s3 --addr 127.0.0.1:$PORT --vfs-cache-mode off $W/s3 > $W/s3.log 2>&1"; sleep 1; }
 nos3() { pkill -f "^rclone serve s3 --addr 127.0.0.1:$PORT .*$W/s3"; }
 end() { sudo umount -l $M 2>/dev/null; nos3; sleep 1; sudo umount $W/img 2>/dev/null; exit $1; }

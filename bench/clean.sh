@@ -2,7 +2,8 @@
 # Deleted content must leave the bucket, also when the service is killed in the middle of that, and it must come to rest.
 # Usage: clean.sh [rounds]
 HERE=$(cd "$(dirname "$0")/.." && pwd); BIN=${ATTIC_BIN:-$HERE/target/release/attic}; R=${1:-6}
-W=$HOME/.cache/attic-bench/clean; PORT=9163; U=http://127.0.0.1:$PORT/bucket; M=$W/mnt
+. "$(dirname "$0")/place.sh"
+W=$B/clean; PORT=9163; U=http://127.0.0.1:$PORT/bucket; M=$W/mnt
 nos3() { pkill -f "^rclone serve s3 --addr 127.0.0.1:$PORT .*$W/s3"; }
 end() { sudo umount -l $M 2>/dev/null; nos3; exit $1; }
 fail() { echo "FAILED: $*"; tail -5 $W/log; end 1; }

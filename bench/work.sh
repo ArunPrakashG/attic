@@ -3,7 +3,8 @@
 # Usage: R2=https://<account>.r2.cloudflarestorage.com/<bucket> work.sh [jobs...]   Fill it first: attic pack <folder> $R2/work1
 # WHERE=<folder> runs the same commands on a plain folder instead, for the time they take by themselves.
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-A=${ATTIC_BIN:-$HERE/target/release/attic}; D=${ATTIC_BENCH:-$HOME/.cache/attic-bench}; M=$D/mnt-w; C=$D/cache-w; S=attic-work
+. "$(dirname "$0")/place.sh"
+A=${ATTIC_BIN:-$HERE/target/release/attic}; D=$B; M=$D/mnt-w; C=$D/cache-w; S=attic-work
 export ATTIC_KEY_FILE=${ATTIC_KEY_FILE:-$HOME/.config/attic/r2.key}
 mkdir -p $M
 stop() { for i in 1 2 3 4 5; do mountpoint -q $M || break; sudo umount $M 2>/dev/null; sleep .5; done; for i in $(seq 100); do tmux has-session -t "=$S" 2>/dev/null || return 0; sleep .1; done; tmux kill-session -t "=$S"; }

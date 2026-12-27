@@ -2,7 +2,8 @@
 # Runs one contestant through the same jobs. Usage: race.sh attic|rclone|juicefs|zerofs|geesefs|disk [jobs...]
 # juicefs and zerofs have their own data formats: run the "load" job once first.
 # Every cold job starts with a new mount and an empty cache.
-D=${ATTIC_BENCH:-$HOME/.cache/attic-bench}
+. "$(dirname "$0")/place.sh"
+D=$B
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 URL=http://10.231.77.2:9000; KEY=; RPATH=plain
 # R2=https://<account>.r2.cloudflarestorage.com/<bucket> runs against a real bucket, with the key in ~/.config/attic/r2.key

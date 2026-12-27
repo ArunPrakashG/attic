@@ -1,7 +1,8 @@
 #!/bin/bash
 # Files grow while other programs look at them: a size must never go back, and the bytes must be right. Usage: readers.sh [seconds]
 HERE=$(cd "$(dirname "$0")/.." && pwd); BIN=${ATTIC_BIN:-$HERE/target/release/attic}; T=${1:-40}
-W=$HOME/.cache/attic-bench/readers; PORT=9173; U=http://127.0.0.1:$PORT/bucket; M=$W/mnt
+. "$(dirname "$0")/place.sh"
+W=$B/readers; PORT=9173; U=http://127.0.0.1:$PORT/bucket; M=$W/mnt
 nos3() { pkill -f "^rclone serve s3 --addr 127.0.0.1:$PORT .*$W/s3"; }
 end() { sudo umount -l $M 2>/dev/null; nos3; exit $1; }
 sudo umount -l $M 2>/dev/null; nos3; sudo rm -rf --one-file-system $W; mkdir -p $W/{mnt,s3/bucket}

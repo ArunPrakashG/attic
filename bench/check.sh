@@ -3,7 +3,8 @@
 # with an empty cache. Usage: check.sh [rounds] [steps]. Uses a local S3 server, or a real bucket with R2=...
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${ATTIC_BIN:-$HERE/target/release/attic}
-W=${ATTIC_CHECK:-$HOME/.cache/attic-bench/check}
+. "$(dirname "$0")/place.sh"
+W=${ATTIC_CHECK:-$B/check}
 ROUNDS=${1:-4}; STEPS=${2:-1200}; MB=${CACHE_MB:-64}
 sudo umount $W/mnt 2>/dev/null; sudo rm -rf $W; mkdir -p $W/{mnt,plain,s3/bucket}
 if [ -n "$R2" ]; then URL=$R2/check-$(date +%s); K="ATTIC_KEY_FILE=$HOME/.config/attic/r2.key"

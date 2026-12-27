@@ -1,7 +1,8 @@
 #!/bin/bash
 # Memory and speed with very many files. Usage: [LIST_MB=60] many.sh [files]
 HERE=$(cd "$(dirname "$0")/.." && pwd); BIN=${ATTIC_BIN:-$HERE/target/release/attic}; N=${1:-1000000}
-W=$HOME/.cache/attic-bench/many; PORT=9153; U=http://127.0.0.1:$PORT/bucket; M=$W/mnt
+. "$(dirname "$0")/place.sh"
+W=$B/many; PORT=9153; U=http://127.0.0.1:$PORT/bucket; M=$W/mnt
 nos3() { pkill -f "^rclone serve s3 --addr 127.0.0.1:$PORT .*$W/s3"; }
 end() { sudo umount -l $M 2>/dev/null; nos3; sleep 1; sudo rm -rf --one-file-system $W; exit $1; }
 up() { tmux new-session -d -s attic-many "sudo $BIN mount $U $M $W/cache 2048 ${LIST_MB:+list=$LIST_MB} 2>&1 | tee -a $W/log"; for i in $(seq 600); do mountpoint -q $M && return; sleep .1; done; echo "did not mount"; tail -5 $W/log; end 1; }
