@@ -57,6 +57,9 @@ fn uninvited(r: &Request) -> bool {
 
 impl Attic {
     fn attr(&self, i: u32, n: &Node) -> FileAttr {
+        Self::attr_of(&self.d, self.uid, self.gid, i, n)
+    }
+    fn attr_of(d: &Drive, uid: u32, gid: u32, i: u32, n: &Node) -> FileAttr {
         let t = UNIX_EPOCH + Duration::from_nanos(n.mtime.max(0) as u64);
         FileAttr {
             ino: INodeNo(i as u64 + 1), size: n.size, blocks: n.size.div_ceil(512),
@@ -68,7 +71,8 @@ impl Attic {
                 libc::S_IFSOCK => FileType::Socket,
                 _ => FileType::RegularFile,
             },
-            perm: n.mode & 0o7777, nlink: (n.parent != NONE) as u32, uid: self.uid, gid: self.gid, rdev: 0, blksize: 1 << 17, flags: 0,
+            nlink: if n.parent == NONE { 0 } else if n.is_dir() { 1 } else { d.cache.list.names(i) },
+            perm: n.mode & 0o7777, uid, gid, rdev: 0, blksize: 1 << 17, flags: 0,
         }
     }
     fn found(&self, t: &Tree, i: u32) -> (FileAttr, Generation) {
@@ -145,8 +149,8 @@ impl Filesystem for Attic {
     fn lookup(&self, _r: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let t = self.d.tree.read().unwrap();
         match t.lookup(id(parent), name.as_bytes()) {
-            Some(i) => {
-                let (a, g) = self.found(&t, i);
+            Some(e) => {
+                let (a, g) = self.found(&t, t.file(e));
                 reply.entry(&FOREVER, &a, g)
             }
             None => {
@@ -171,7 +175,7 @@ impl Filesystem for Attic {
             TimeOrNow::Now => tree::now(),
             TimeOrNow::SpecificTime(t) => t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64),
         });
-        let (d, uid, gid) = (self.d.clone(), self.uid, self.gid);
+        let (d, a, uid, gid) = (self.d.clone(), self.d.clone(), self.uid, self.gid);
         let rest = move |d: &Drive| {
             if s.mode.is_some() || mtime.is_some() {
                 d.set(i, s.mode.map(|m| m.bits()), mtime)?;
@@ -179,7 +183,7 @@ impl Filesystem for Attic {
             d.node(i)
         };
         let answer = move |r: Result<Node, i32>, reply: ReplyAttr| match r {
-            Ok(n) => reply.attr(&FOREVER, &Attic::plain_attr(uid, gid, i, &n)),
+            Ok(n) => reply.attr(&FOREVER, &Attic::attr_of(&a, uid, gid, i, &n)),
             Err(x) => reply.error(no(x)),
         };
         match s.size.map_or(Ok(true), |z| self.d.resize(i, z)) {
@@ -217,6 +221,9 @@ impl Filesystem for Attic {
     fn symlink(&self, _r: &Request, parent: INodeNo, name: &OsStr, target: &Path, _o: Owner, _s: &[SecurityContext<'_>], reply: ReplyEntry) {
         self.entry(self.d.make(id(parent), name.as_bytes(), libc::S_IFLNK as u16 | 0o777, target.as_os_str().as_bytes()), reply);
     }
+    fn link(&self, _r: &Request, ino: INodeNo, to: INodeNo, new: &OsStr, reply: ReplyEntry) {
+        self.entry(self.d.link(id(ino), id(to), new.as_bytes()).map(|_| id(ino)), reply);
+    }
     fn unlink(&self, _r: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         Self::empty(self.d.remove(id(parent), name.as_bytes(), false), reply);
     }
@@ -232,15 +239,15 @@ impl Filesystem for Attic {
     }
     fn opendir(&self, _r: &Request, ino: INodeNo, _f: OpenFlags, reply: ReplyOpen) {
         // The listing as it is now, so that deleting files while going through a folder skips nothing.
-        let t = self.d.tree.read().unwrap();
-        if !t.is_dir(id(ino)) {
-            return reply.error(Errno::ENOENT);
+        match self.d.walk(id(ino)) {
+            Ok(kids) => reply.opened(FileHandle(Box::into_raw(Box::new(kids)) as u64), FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE),
+            Err(x) => reply.error(no(x)),
         }
-        reply.opened(FileHandle(Box::into_raw(Box::new(t.list.kids(id(ino)))) as u64), FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE)
     }
     fn releasedir(&self, _r: &Request, _i: INodeNo, fh: FileHandle, _f: OpenFlags, reply: ReplyEmpty) {
         // Made by into_raw in opendir, and released exactly once.
         drop(unsafe { Box::from_raw(fh.0 as *mut Vec<u32>) });
+        self.d.walked();
         reply.ok();
     }
     fn readdirplus(&self, _r: &Request, ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectoryPlus) {
@@ -254,9 +261,9 @@ impl Filesystem for Attic {
                     let up = t.get(i).map(|d| d.parent).filter(|&p| p != NONE).unwrap_or(i);
                     (up, t.get(up).unwrap_or_default(), b"..".to_vec())
                 }
-                _ => match t.row(kids[k as usize - 2]) {
-                    Some((n, name)) if n.parent == i => (kids[k as usize - 2], n, name),
-                    _ => continue, // gone since the folder was opened
+                _ => match self.d.step(&t, i, kids, k as usize - 2) {
+                    Some(x) => x,
+                    None => continue, // gone since the folder was opened
                 }
             };
             if reply.add(k + 1, OsStr::from_bytes(&name), &FOREVER, &self.attr(id, &n), Generation(0)) {
@@ -269,8 +276,7 @@ impl Filesystem for Attic {
         let kids = unsafe { &*(fh.0 as *const Vec<u32>) };
         let t = self.d.tree.read().unwrap();
         for k in offset..kids.len() as u64 {
-            let n = kids[k as usize];
-            if let Some((x, name)) = t.row(n) && x.parent == id(ino) && reply.add(INodeNo(n as u64 + 1), k + 1, self.attr(n, &x).kind, OsStr::from_bytes(&name)) {
+            if let Some((n, x, name)) = self.d.step(&t, id(ino), kids, k as usize) && reply.add(INodeNo(n as u64 + 1), k + 1, self.attr(n, &x).kind, OsStr::from_bytes(&name)) {
                 break;
             }
         }
@@ -390,14 +396,6 @@ impl Filesystem for Attic {
         let (used, items) = (t.list.units.load(Relaxed).max(0) as u64, t.list.items.load(Relaxed).max(0) as u64);
         let free = 1u64 << 30; // the bucket has no size limit, so show 4 TB free
         reply.statfs(used + free, free, free, items, 1 << 30, 4096, 255, 4096);
-    }
-}
-
-impl Attic {
-    fn plain_attr(uid: u32, gid: u32, i: u32, n: &Node) -> FileAttr {
-        let t = UNIX_EPOCH + Duration::from_nanos(n.mtime.max(0) as u64);
-        let kind = if n.is_dir() { FileType::Directory } else if n.kind() == libc::S_IFLNK { FileType::Symlink } else { FileType::RegularFile };
-        FileAttr { ino: INodeNo(i as u64 + 1), size: n.size, blocks: n.size.div_ceil(512), atime: t, mtime: t, ctime: t, crtime: t, kind, perm: n.mode & 0o7777, nlink: 1, uid, gid, rdev: 0, blksize: 1 << 17, flags: 0 }
     }
 }
 

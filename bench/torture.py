@@ -8,9 +8,10 @@ SIZES = [0, 1, 100, 4096, 70_000, 400_000, 524_288, 524_289, 1_048_576, 1_500_00
 
 
 def tree(root):
-    out = {}
+    out, same = {}, {}
     for d, dirs, files in os.walk(root):
-        for n in dirs + files:
+        dirs.sort()
+        for n in dirs + sorted(files):
             p = os.path.join(d, n)
             s = os.lstat(p)
             r = os.path.relpath(p, root)
@@ -19,7 +20,8 @@ def tree(root):
             elif stat.S_ISDIR(s.st_mode):
                 out[r] = ("dir", s.st_mode)
             else:
-                out[r] = ("file", s.st_mode, s.st_size)
+                # Which names belong to one file: each says the first name that was seen for it.
+                out[r] = ("file", s.st_mode, s.st_size, s.st_nlink, same.setdefault(s.st_ino, r))
     return out
 
 
@@ -81,8 +83,8 @@ def pwrite(p, off, data, how):
 
 
 for i in range(count):
-    op = rnd.choices(["new", "write", "append", "cut", "delete", "move", "mkdir", "rmtree", "link", "save", "chmod", "map", "hold", "copy", "swap", "read", "log"],
-                     [20, 20, 12, 8, 8, 8, 4, 0.5, 2, 8, 3, 4, 4, 4, 2, 10, 6])[0]
+    op = rnd.choices(["new", "write", "append", "cut", "delete", "move", "mkdir", "rmtree", "link", "save", "chmod", "map", "hold", "copy", "swap", "read", "log", "hard"],
+                     [20, 20, 12, 8, 8, 8, 4, 0.5, 2, 8, 3, 4, 4, 4, 2, 10, 6, 9])[0]
     f = rnd.choice(files) if files else None
     if op == "new" or not f:
         p = os.path.join(rnd.choice(dirs), f"f{seed}-{i}")
@@ -124,6 +126,11 @@ for i in range(count):
     elif op == "link":
         p = os.path.join(rnd.choice(dirs), f"l{seed}-{i}")
         both(lambda r: os.symlink(f, os.path.join(r, p)))
+    elif op == "hard":  # one more name for the same file
+        p = os.path.join(rnd.choice(dirs) if rnd.random() < 0.7 else os.path.dirname(f), f"h{seed}-{i}")
+        if both(lambda r: os.link(os.path.join(r, f), os.path.join(r, p)))[0]:
+            files.append(p)
+            both(lambda r: os.stat(os.path.join(r, f)).st_nlink)
     elif op == "save":  # as editors do it: a new file, renamed over the old one
         data = content(rnd.choice(SIZES[:8]))
         def save(r):

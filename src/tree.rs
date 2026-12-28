@@ -11,6 +11,9 @@ pub const BLOCK: u64 = 1 << 20;
 /// Files up to this size are packed together; larger ones get blocks of their own.
 pub const SMALL_MAX: u64 = 512 << 10;
 pub const NONE: u32 = u32::MAX;
+/// The mode of a further name of a file (a hard link). Such an entry has a name and a folder, and `first` is the
+/// number of the file. Device files have this type elsewhere; a drive never holds one.
+pub const LINK: u16 = libc::S_IFCHR as u16;
 /// Marks a file with blocks of its own, in the field that otherwise says where in its block a small file starts.
 const LARGE: u32 = u32::MAX;
 pub const ROOT: u32 = 0;
@@ -34,6 +37,9 @@ impl Node {
     }
     pub fn is_dir(&self) -> bool {
         self.kind() == libc::S_IFDIR
+    }
+    pub fn is_link(&self) -> bool {
+        self.mode == LINK
     }
     pub fn is_large(&self) -> bool {
         self.aux == LARGE && self.kind() == libc::S_IFREG
@@ -78,8 +84,13 @@ impl Tree {
     pub fn is_dir(&self, id: u32) -> bool {
         self.get(id).is_some_and(|n| n.is_dir())
     }
+    /// The entry with this name. For a further name of a file it is not the file itself.
     pub fn lookup(&self, dir: u32, name: &[u8]) -> Option<u32> {
         self.list.lookup(dir, name)
+    }
+    /// The file that an entry stands for.
+    pub fn file(&self, entry: u32) -> u32 {
+        self.get(entry).filter(|n| n.is_link()).map_or(entry, |n| n.first)
     }
     /// Changes a file without noting it anywhere yet; save() does that.
     pub fn change(&self, id: u32, f: impl FnOnce(&mut Node)) {
