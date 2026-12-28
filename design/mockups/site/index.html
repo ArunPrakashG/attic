@@ -3,78 +3,107 @@
 <head>
 <meta charset="utf-8">
 <title>Attic drive website</title>
-<meta name="claude:search" content="Marketing site mockup for Attic, a drive for your PC whose files live in your own Cloudflare R2 or AWS S3 storage. A 3D dollhouse fills the page: boxes fly from a crammed room into an attic that never ends, and scrolling climbs the floors past a demo, speed results, a cost slider and the limits.">
+<meta name="claude:search" content="Marketing site mockup for Attic, a drive for your PC whose files live in your own Cloudflare R2 or AWS S3 storage. Deep green and amber. A 3D exploded view of five layers, from apps down to cloud storage, animates first reads, cached reads, saving and cache size as you scroll, followed by speed tests, a cost chart and the limits.">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="Attic adds a folder to your PC that grows as you need it. The files live in your own Cloudflare R2 or AWS S3 storage and come down when you open them.">
+<meta name="description" content="Attic is a folder that lists all your files and keeps the ones you use on your SSD. The rest live in your own Cloudflare R2 or AWS S3 storage.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Anybody:wdth,wght@50..150,100..900&family=Familjen+Grotesk:wght@400..700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,100..900&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="site.css">
 </head>
 <body>
-<canvas id="house" aria-hidden="true"></canvas>
-<a class="skip" href="#top">Skip to the text</a>
-<header>
-  <a class="mark" href="#top">Attic</a>
-  <nav aria-label="Sections"><a href="#open">How it works</a><a href="#speed">Speed</a><a href="#cost">Cost</a><a href="#limits">Limits</a></nav>
-</header>
+<a class="skip" href="#how">Skip to the text</a>
+<div class="story" id="top">
+  <div class="stage" id="stage">
+    <canvas id="stack3d" role="img" aria-label="Five layers seen from above: your apps, the Attic folder, the file list, the cache on your SSD and your cloud storage. Pieces of files move between them. The text beside it says the same in words."></canvas>
+    <div id="names" aria-hidden="true"></div>
+    <button type="button" id="play" hidden>Pause motion</button>
+  </div>
+  <header class="wrap">
+    <a class="mark" href="#top"><svg viewBox="0 0 20 20" width="22" height="22" aria-hidden="true"><path d="M10 1l9 4.5-9 4.5-9-4.500z" fill="#ffb81f"/><path d="M1 10l9 4.500 9-4.500M1 14.500L10 19l9-4.500" fill="none" stroke="currentColor" stroke-width="2"/></svg>Attic</a>
+    <nav aria-label="Sections"><a href="#how">How it works</a><a href="#speed">Speed</a><a href="#cost">Cost</a><a href="#limits">Limits</a></nav>
+  </header>
+  <div class="wrap hero" data-scene="0"><div class="copy">
+    <h1>Add storage to your PC without buying a drive</h1>
+    <p>Attic is a folder that lists all your files and keeps the ones you use on your SSD. The rest live in your own Cloudflare R2 or AWS S3 storage, and arrive when you open them.</p>
+    <p class="acts"><a class="btn" href="#how">See how it works</a><a href="#cost">Work out the cost</a></p>
+  </div></div>
+  <section id="how" class="wrap" aria-label="How it works">
+    <article data-scene="1"><div class="copy"><h2>One folder, five layers</h2><p>Your apps see an ordinary folder. Under it, Attic decides what comes from your SSD and what has to come from your storage.</p></div></article>
+    <article data-scene="2"><div class="copy"><h2>Browsing stays on your PC</h2><p>Every name, size and date is kept in a small database on your SSD. Looking through folders doesn’t wait for the cloud, and the list uses at most about 60 MB of memory.</p><p class="fact">Every folder of 10,000 files listed in 0.23 s</p></div></article>
+    <article data-scene="3"><div class="copy"><h2>First read: from the cloud</h2><p>Attic asks for exactly the piece your app is waiting for, 128 KB at a time. While your app uses it, the pieces that come next are fetched side by side.</p><p class="fact">A 512 MB video starts in 0.2 s</p></div></article>
+    <article data-scene="4"><div class="copy"><h2>Small files travel together</h2><p>Fetching small files one at a time is what usually makes cloud drives slow. Attic packs them into 1 MB blocks, so one request brings a whole group of neighbours.</p><p class="fact">1,000 small files read in 1.5 s</p></div></article>
+    <article data-scene="5"><div class="copy"><h2>Next read: from your SSD</h2><p>What you opened is now cached. The request stops at your SSD and your connection isn’t used at all.</p><p class="fact">The whole 512 MB in 0.4 s</p></div></article>
+    <article data-scene="6"><div class="copy"><h2>Saving doesn’t wait</h2><p>A saved file is safe on your SSD before your app carries on. Attic packs it and sends it to your storage in the background.</p><p class="fact">10,000 files unpacked in 1.5 s</p></div></article>
+    <article data-scene="7"><div class="copy"><h2>A bigger cache keeps more close</h2><p>When the cache is full, whatever you haven’t used for longest makes room. Give Attic more of your SSD and big files stay, so they don’t need a second download.</p><p class="fact">You choose the size, and can change it later</p></div></article>
+  </section>
+</div>
 
-<main id="top">
-  <section class="hero" data-stop="0"><div class="txt">
-    <h1><span class="tight">Your drive is full.</span> <span class="roomy">Your attic<br>isn’t.</span></h1>
-    <p class="lead">Attic adds a folder to your PC that grows as you need it. The files live in your own Cloudflare R2 or AWS S3 storage and come down when you open them.</p>
-    <p class="acts"><a class="btn" href="#open">Open a file</a><a class="quiet" href="#cost">See what it costs</a></p>
-  </div></section>
-
-  <section id="open" data-stop="1"><div class="txt split"><div class="pane">
-    <h2>Every file is listed. None take up space until you open them.</h2>
-    <p>Pick one and watch it come down.</p>
-    </div><div class="pane" id="shelf">
-    <ul class="files" id="files"></ul>
-    <p class="say" id="say" role="status">The times you’ll see were measured on a real drive.</p>
+<main id="main">
+<section id="speed" class="tint"><div class="wrap">
+  <div class="two">
+    <h2>The first read is as fast as your internet. After that, your SSD does the work.</h2>
+    <p>An uncached read is the first time you open something: it comes from the cloud. Attic keeps a copy on your SSD, so the next read is a cached one and never touches your connection. Files you save on this PC start out cached.</p>
+  </div>
+  <div class="big">
+    <h3>Opening a whole 512 MB file</h3>
+    <div id="bigbars"></div>
+  </div>
+  <div class="two cache">
+    <div>
+      <h3>Have a roomy SSD? Give Attic more of it.</h3>
+      <p>You choose how much it may keep. When that is full, whatever you haven’t used for longest makes room. It stays in your storage.</p>
+      <label for="size">Keep up to <output id="sizeOut" for="size">50 GB</output> on this PC</label>
+      <input type="range" id="size" min="0" max="6" step="1" value="3">
     </div>
-  </div></section>
+    <div>
+      <p class="fits" id="fits"></p>
+      <canvas id="stack" aria-hidden="true"></canvas>
+    </div>
+  </div>
+  <h3>Other jobs</h3>
+  <p class="keys"><span><i class="k first"></i>Attic, uncached</span><span><i class="k here"></i>Attic, cached</span><span><i class="k disk"></i>Hard disk</span></p>
+  <div class="jobs" id="jobs"></div>
+  <h3>Against other tools that turn S3 storage into a drive</h3>
+  <p>Reading 1,000 small files one by one, uncached, from the same storage.</p>
+  <div id="rivals"></div>
+  <p class="note">Measured on 28 December 2026 on one PC with a 158 Mbps line and Cloudflare R2, middle of three runs, rclone one run. Memory was cleared before each hard disk and cached test, so those reads really come from the disk. Your connection and drives will give other numbers.</p>
+</div></section>
 
-  <section id="speed" data-stop="2"><div class="txt">
-    <h2>About as quick as a hard disk.</h2>
-    <p>Seconds for the same job, with nothing on the PC yet. Whatever you opened recently is already on your SSD and skips all of this.</p>
-    <div class="race" id="race"></div>
-    <h3>Reading 1,000 small files from the same bucket</h3>
-    <div class="race slim" id="rivals"></div>
-    <p class="note">Measured on 28 December 2026 on one PC with a 158 Mbps line and Cloudflare R2. Your line sets the speed of big files.</p>
-  </div></section>
+<section id="cost"><div class="wrap">
+  <h2>Pay for what you store, month by month</h2>
+  <div class="costs">
+    <div>
+      <label for="gb">I want to store <output id="gbOut" for="gb">200 GB</output></label>
+      <input type="range" id="gb" min="0" max="100" value="50">
+      <p class="price" id="price"><b id="usd">$3.52</b> <span>a month</span></p>
+      <p class="drive"><label for="drive">A new drive would cost me $</label><input id="drive" type="number" inputmode="numeric" min="1" max="9999" value="120"></p>
+      <p class="verdict" id="verdict" role="status"></p>
+    </div>
+    <svg id="chart" role="img" aria-label="Total paid over three years, compared with the price of a new drive"></svg>
+  </div>
+  <p class="note">Cloudflare R2 storage at its price from January 2027: $0.0185 per GB a month, first 10 GB free, no charge for downloads. Requests cost a little extra past a free monthly allowance. AWS S3 has its own prices and charges for downloads.</p>
+</div></section>
 
-  <section id="cost" data-stop="3"><div class="txt">
-    <h2>Pay for the boxes, not the building.</h2>
-    <label class="amount" for="gb">I need room for <output id="gbOut" for="gb">200 GB</output></label>
-    <input type="range" id="gb" min="0" max="100" value="43" aria-describedby="price">
-    <p class="price" id="price"><b id="usd">$3.52</b> a month</p>
-    <p class="versus"><label for="drive">A new drive would cost me $</label><input id="drive" type="number" inputmode="numeric" min="1" max="9999" value="120"><span id="months"></span></p>
-    <p class="note">Storage on Cloudflare R2 at its price from January 2027: $0.0185 per GB a month, with the first 10 GB free and no charge for downloads. Cloudflare adds a small fee for requests past a free monthly allowance. Attic itself is free.</p>
-  </div></section>
-
-  <section id="limits" data-stop="4"><div class="txt">
-    <h2>What it won’t do.</h2>
-    <dl>
-      <div><dt>It isn’t a backup</dt><dd>Delete a file in Attic and it is gone from the cloud too.</dd></div>
-      <div><dt>One computer at a time</dt><dd>Sharing one attic between computers is being built.</dd></div>
-      <div><dt>Linux first</dt><dd>A Mac version is on the way.</dd></div>
-      <div><dt>No lock of its own yet</dt><dd>Your storage provider encrypts what it keeps. Attic doesn’t add a layer on top.</dd></div>
-      <div><dt>Unopened files need a connection</dt><dd>Offline, you keep working with what is already on the PC. Changes go up when you’re back.</dd></div>
-    </dl>
-  </div></section>
-
-  <div class="climb" aria-hidden="true"></div>
-
-  <section class="end" data-stop="5"><div class="txt">
-    <h2>No ceiling.</h2>
-    <p class="lead">Attic will be open source. It’s in daily use on its maker’s own PC first, and comes out once it has earned your files.</p>
-    <p class="acts"><a class="btn" href="#top">Back down to the start</a></p>
-    <footer><p>Made by <a href="https://arunprakashg.com">Arun Prakash</a>. Not connected with Cloudflare or Amazon.</p></footer>
-  </div></section>
+<section id="limits" class="tint"><div class="wrap">
+  <h2>Know this before you rely on it</h2>
+  <dl>
+    <div><dt>It isn’t a backup</dt><dd>Delete a file in Attic and it is gone from your storage too.</dd></div>
+    <div><dt>One computer at a time</dt><dd>Sharing one drive between computers is being built.</dd></div>
+    <div><dt>Linux first</dt><dd>A Mac version is on the way.</dd></div>
+    <div><dt>No encryption of its own yet</dt><dd>Your storage provider encrypts what it keeps. Attic doesn’t add a layer on top.</dd></div>
+    <div><dt>Uncached files need a connection</dt><dd>Offline, you keep working with what is on your SSD. Changes go up when you’re back.</dd></div>
+    <div><dt>Not a match for an SSD on first reads</dt><dd>A big file you’ve never opened here takes as long as downloading it.</dd></div>
+  </dl>
+</div></section>
 </main>
-<script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+
+<footer><div class="wrap">
+  <h2>Open source, once it’s ready</h2>
+  <p>Attic is in daily use on its maker’s own PC first. The code will be public when it has proved itself there.</p>
+  <p class="fine">Made by <a href="https://arunprakashg.com">Arun Prakash</a>. Not connected with Cloudflare or Amazon.</p>
+</div></footer>
 <script src="page.js"></script>
-<script src="house.js"></script>
+<script type="module" src="layers.js"></script>
 </body>
 </html>
