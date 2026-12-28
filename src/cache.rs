@@ -15,7 +15,7 @@ use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Semaphore, oneshot};
 
 const ABSENT: u8 = 0;
@@ -54,6 +54,12 @@ enum How {
     Maybe,
 }
 
+/// Uses of a block count as separate visits when they are this many seconds apart. What a job writes and reads
+/// again within minutes says nothing about whether anyone comes back to it.
+const APART: u64 = 1800;
+/// For how many of these times a block that was dropped is still worth bringing back: a week.
+const RECENT: u16 = 7 * 48;
+
 /// What this session knows about one block; where it is stored is in the list. All zeros is a valid, idle block.
 pub struct Block {
     stamp: AtomicU32,
@@ -69,6 +75,9 @@ pub struct Block {
     coming: AtomicU16,
     /// The pieces that programs read this session.
     read: AtomicU16,
+    /// The last visit by a program, in thirds of the time between two visits; 0 is never. And how many there were.
+    seen: AtomicU16,
+    visits: AtomicU8,
     state: AtomicU8,
     pub dirty: AtomicU8,
     used: AtomicU8,
@@ -122,6 +131,10 @@ pub struct Cache {
     /// First uses in earlier sessions, newest session first.
     order: Vec<(u32, u16)>,
     clock: AtomicU32,
+    /// Blocks set aside for what someone came back to.
+    share: AtomicU32,
+    /// Seconds in a third of the time between two visits.
+    third: u64,
     began: Instant,
     /// Who waits for a block, and for which pieces of it.
     waiters: Mutex<HashMap<u32, Vec<(u32, oneshot::Sender<bool>)>>>,
@@ -247,7 +260,7 @@ impl Cache {
         let small = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("small"))?;
         Ok(Cache {
             store, journal, list, dir: dir.into(), small, large: Default::default(), t: Table::new(MAX_BLOCKS)?, met: Table::new(MAX_BLOCKS / GROUP as usize / 64)?, land: std::array::from_fn(|_| Mutex::new(())), order: vec![],
-            clock: 1.into(), began: Instant::now(), waiters: Default::default(), predict: Default::default(), guard: RwLock::new(()), pinned: Default::default(), shown: Default::default(), mount: OnceLock::new(),
+            clock: 1.into(), share: ((budget / BLOCK / 2) as u32).into(), third: std::env::var("ATTIC_APART").ok().and_then(|s| s.parse().ok()).unwrap_or(APART).max(3) / 3, began: Instant::now(), waiters: Default::default(), predict: Default::default(), guard: RwLock::new(()), pinned: Default::default(), shown: Default::default(), mount: OnceLock::new(),
             prefetch_slots: Arc::new(Semaphore::new(8)), small_slots: Arc::new(Semaphore::new(48)), rt, count: 0.into(), loose: 0.into(), blind: 0.into(), readers: 0.into(), lone: 0.into(), missed: 0.into(), budget: (budget / BLOCK).max(16) as u32, limit: ((budget / BLOCK).max(16) as u32).into(), low: false.into(), stuck: false.into(),
             evicting: false.into(), learn, unsent: 0.into(), waiting: Default::default(), arrived: Default::default(), arrivals: 0.into(), written: Default::default(), doomed: Default::default(),
             stalls: 0.into(), fetched: 0.into(), pieces: 0.into(),
@@ -283,7 +296,39 @@ impl Cache {
     /// Makes a block count as just used.
     pub fn used(&self, b: u32) -> bool {
         self.t[b].stamp.store(self.clock.load(Relaxed), Relaxed);
+        self.visit(b);
         true
+    }
+    /// The blocks that programs came back to, newest first, as many as half of the cache can hold: which of them are
+    /// not here. For a quiet moment, so the share for this kind is half of the cache again.
+    pub fn missing(&self) -> Vec<u32> {
+        if !self.learn {
+            return vec![];
+        }
+        let half = self.limit.load(Relaxed) / 2;
+        self.share.store(half, Relaxed);
+        let now = self.now();
+        let mut all: Vec<(u32, u32)> = self.met().map(|b| (b, &self.t[b])).filter(|(b, x)| x.visits.load(Relaxed) > 1 && now.wrapping_sub(x.seen.load(Relaxed)) / 3 < RECENT && self.list.place(*b).key != DEAD_KEY).map(|(b, x)| (x.stamp.load(Relaxed), b)).collect();
+        all.sort_unstable_by(|a, b| b.cmp(a));
+        all.truncate(half as usize);
+        all.into_iter().map(|x| x.1).filter(|&b| self.t[b].state.load(Acquire) == ABSENT && !self.in_part(b) && self.list.place(b).loc.clen > 0).collect()
+    }
+    /// Something is wanted again that was dropped. Its kind gets more of the cache, at the cost of the other. A job
+    /// that needs the room gets it fast; what it pushed out comes back in a quiet moment.
+    fn regret(&self, came_back: bool) {
+        let limit = self.limit.load(Relaxed);
+        let _ = self.share.try_update(Relaxed, Relaxed, |s| Some(if came_back { s + 1 } else { s.saturating_sub(8) }.clamp(limit / 10, limit / 2)));
+    }
+    fn now(&self) -> u16 {
+        ((SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_secs()) / self.third) as u16).max(1)
+    }
+    fn visit(&self, b: u32) {
+        let (x, now) = (&self.t[b], self.now());
+        let was = x.seen.load(Relaxed);
+        if was == 0 || now.wrapping_sub(was) >= 3 {
+            x.seen.store(now, Relaxed);
+            x.visits.store(x.visits.load(Relaxed).saturating_add(1), Relaxed);
+        }
     }
     fn landing(&self, b: u32) -> MutexGuard<'_, ()> {
         self.land[b as usize % self.land.len()].lock().unwrap()
@@ -371,6 +416,18 @@ impl Cache {
                 }
             }
         }
+        // What was used last, and how often, oldest first.
+        let uses = fs::read(self.dir.join("uses")).unwrap_or_default();
+        for (i, c) in uses.chunks_exact(8).enumerate() {
+            let (b, w) = (word(c, 0), word(c, 1));
+            if b < next && self.list.place(b).key != DEAD_KEY {
+                self.meet(b);
+                self.t[b].stamp.store(i as u32 + 1, Relaxed);
+                self.t[b].seen.store(w as u16, Relaxed);
+                self.t[b].visits.store((w >> 16) as u8, Relaxed);
+            }
+        }
+        self.clock.store(uses.len() as u32 / 8 + 1, Relaxed);
         // It says nothing any more once something has changed.
         match fs::remove_file(kept) {
             Err(x) if x.kind() != io::ErrorKind::NotFound => Err(x),
@@ -394,8 +451,13 @@ impl Cache {
         fs::write(self.dir.join("pieces"), v)
     }
 
-    /// Keeps the order of first uses for the next session.
+    /// Keeps the order of first uses for the next session, and what is known about the blocks that are here or may come back.
     pub fn save_order(&self) -> io::Result<()> {
+        let mut uses: Vec<(u32, u32, u32)> = self.met().map(|b| (b, &self.t[b])).filter(|(b, x)| (x.visits.load(Relaxed) > 1 || self.present(*b) || self.in_part(*b)) && self.list.place(*b).key != DEAD_KEY).map(|(b, x)| (x.stamp.load(Relaxed), b, x.seen.load(Relaxed) as u32 | (x.visits.load(Relaxed) as u32) << 16)).collect();
+        uses.sort_unstable();
+        uses.drain(..uses.len().saturating_sub(4 * self.budget as usize));
+        fs::write(self.dir.join("uses.new"), uses.iter().flat_map(|x| (x.1 as u64 | (x.2 as u64) << 32).to_le_bytes()).collect::<Vec<u8>>())?;
+        fs::rename(self.dir.join("uses.new"), self.dir.join("uses"))?;
         let now = self.predict.lock().unwrap().now.clone();
         let mut seen = HashSet::new();
         let now = now.iter().map(|&b| (b, self.t[b].read.load(Relaxed)));
@@ -524,6 +586,10 @@ impl Cache {
     pub fn has(&self, b: u32, at: u32, end: u32) -> bool {
         self.present(b) || self.need(b, at, end) & !(self.t[b].parts.load(Acquire) as u32) == 0
     }
+    /// Some of its pieces are here, but not the whole block.
+    fn in_part(&self, b: u32) -> bool {
+        self.t[b].state.load(Acquire) == ABSENT && self.t[b].parts.load(Acquire) != 0
+    }
     /// The pieces that a stretch of a block sits in.
     fn need(&self, b: u32, at: u32, end: u32) -> u32 {
         let Place { loc: l, cuts, .. } = self.list.place(b);
@@ -596,6 +662,7 @@ impl Cache {
         let x = &self.t[b];
         x.wrote.store(self.seconds(), Relaxed);
         x.stamp.store(self.clock.load(Relaxed), Relaxed);
+        self.visit(b);
         let was = x.dirty.swap(DIRTY, AcqRel);
         if was != DIRTY {
             self.journal.add(|v| Rec::Dirty(b).put(v));
@@ -773,7 +840,11 @@ impl Cache {
     pub fn touch(self: &Arc<Self>, b: u32, at: u32, end: u32) {
         self.meet(b);
         let x = &self.t[b];
-        x.stamp.store(self.clock.fetch_add(1, Relaxed), Relaxed);
+        let before = x.stamp.swap(self.clock.fetch_add(1, Relaxed), Relaxed);
+        self.visit(b);
+        if before != 0 && x.state.load(Acquire) == ABSENT && x.parts.load(Relaxed) | x.coming.load(Relaxed) == 0 {
+            self.regret(x.visits.load(Relaxed) > 1);
+        }
         let first_use = x.used.swap(2, Relaxed) != 2;
         let want = self.need(b, at, end);
         x.read.fetch_or(if want == ALL { u16::MAX } else { want as u16 }, Relaxed);
@@ -1258,7 +1329,9 @@ impl Cache {
         self.limit.store(new, Relaxed);
         self.low.store(free < spare / 2, Relaxed);
     }
-    /// Drops the blocks that were not used for the longest time, when there are too many.
+    /// Drops blocks when there are too many: first what was used in one go only, then what someone came back to,
+    /// each from the longest unused on. The second kind has a share of the cache for itself, so that one big job
+    /// cannot push out everything. The share is half at first, and moves when the wrong things were dropped.
     pub fn trim(self: &Arc<Self>) {
         if self.held() > self.limit.load(Relaxed) && !self.evicting.swap(true, AcqRel) {
             let me = self.clone();
@@ -1276,17 +1349,28 @@ impl Cache {
     }
     fn evict(&self) -> io::Result<()> {
         // Counted in pieces, since many blocks are here only in part.
-        let goal = self.held().saturating_sub(self.limit.load(Relaxed) / 10 * 9) * PIECES;
-        let in_part = |b: u32| self.t[b].state.load(Acquire) == ABSENT && self.t[b].parts.load(Acquire) != 0;
-        let mut old: Vec<(u32, u32)> = self.met().filter(|&b| (self.present(b) || in_part(b)) && self.t[b].dirty.load(Acquire) == CLEAN).map(|b| (self.t[b].stamp.load(Relaxed), b)).collect();
+        let over = |of: u32| self.held().saturating_sub(self.limit.load(Relaxed) * of / 100) * PIECES;
+        // No more than needed goes of what someone came back to: soon more of the rest is sent, and can go instead.
+        let (goal, least) = (over(90), over(98));
+        let in_part = |b: u32| self.in_part(b);
+        let mut old: Vec<(bool, u32, u32)> = self.met().filter(|&b| (self.present(b) || in_part(b)) && self.t[b].dirty.load(Acquire) == CLEAN).map(|b| (self.t[b].visits.load(Relaxed) > 1, self.t[b].stamp.load(Relaxed), b)).collect();
+        old.sort_unstable();
+        // While much waits to be sent, a job needs what is left for the files that it works on.
+        let free = self.limit.load(Relaxed).saturating_sub(self.unsent.load(Relaxed));
+        let mut room = self.share.load(Relaxed).min(free / 2) * PIECES;
+        for x in old.iter_mut().rev().take_while(|x| x.0) {
+            let size = if in_part(x.2) { self.t[x.2].parts.load(Relaxed).count_ones() } else { PIECES };
+            x.0 = room >= size;
+            room = room.saturating_sub(size);
+        }
         old.sort_unstable();
         let (mut gone, mut loose, mut sum) = (vec![], vec![], 0);
         let (mapped, mut looked, mut whole) = (self.mapped(), HashSet::new(), vec![]);
         {
             let _g = self.guard.write().unwrap();
             let pinned = self.pinned.lock().unwrap();
-            for (_, b) in old {
-                if sum >= goal {
+            for (kept, _, b) in old {
+                if sum >= if kept { least } else { goal } {
                     break;
                 }
                 let x = &self.t[b];

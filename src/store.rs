@@ -1,4 +1,5 @@
 //! The remote side: requests against an S3 style bucket address, signed when a key is set.
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use bytes::Bytes;
 use ring::{digest, hmac};
 use std::io::{self, Error};
@@ -24,6 +25,11 @@ pub struct Store {
     usual: AtomicU64,
     /// Requests that were slow enough to be asked a second time.
     pub again: AtomicU64,
+    /// Usual time of an upload, in microseconds for each MB and one more.
+    usual_up: AtomicU64,
+    /// Uploads, and those that were slow enough to be sent a second time.
+    pub puts: AtomicU64,
+    pub puts_again: AtomicU64,
     pub gets: AtomicU64,
     pub bytes: AtomicU64,
 }
@@ -88,7 +94,7 @@ impl Store {
         if key.is_some() && !base.starts_with("https://") && !host.starts_with("127.0.0.1:") {
             return Err(e("a signed bucket address must use https"));
         }
-        Ok(Store { http, up, host: host.into(), path, base, key, region: std::env::var("ATTIC_REGION").unwrap_or("auto".into()), usual: 100_000.into(), again: 0.into(), gets: 0.into(), bytes: 0.into() })
+        Ok(Store { http, up, host: host.into(), path, base, key, region: std::env::var("ATTIC_REGION").unwrap_or("auto".into()), usual: 100_000.into(), again: 0.into(), usual_up: 500_000.into(), puts: 0.into(), puts_again: 0.into(), gets: 0.into(), bytes: 0.into() })
     }
 
     pub fn address(&self) -> &str {
@@ -140,8 +146,41 @@ impl Store {
         all.join_all().await;
     }
     /// Sends an object. With only_new, an object that is there already is an error of kind AlreadyExists.
+    ///
+    /// Now and then a connection gets stuck for half a minute while the others are fine. An upload that takes much
+    /// longer than usual goes out once more on another connection, and the first one that arrives wins.
     pub async fn put(&self, key: &str, body: Vec<u8>, only_new: bool) -> io::Result<()> {
         let body = Bytes::from(body);
+        self.puts.fetch_add(1, Relaxed);
+        if only_new {
+            return self.put_tries(key, body, true).await; // the second one would find the first
+        }
+        let size = (body.len() as u64 >> 20) + 1;
+        let usual = self.usual_up.load(Relaxed);
+        let late = Duration::from_micros((usual * 3 * size).clamp(2_000_000, 60_000_000));
+        let once = async || {
+            let t = std::time::Instant::now();
+            (self.put_tries(key, body.clone(), false).await, t.elapsed().as_micros() as u64 / size)
+        };
+        let (mut going, mut n) = (FuturesUnordered::from_iter([once()]), 1);
+        loop {
+            tokio::select! {
+                Some((r, took)) = going.next() => if r.is_ok() {
+                    // Learns quickly that the line is fast, and slowly that it is slow.
+                    self.usual_up.store(if took < usual { (usual + took) / 2 } else { (usual * 7 + took.min(usual * 4)) / 8 }, Relaxed);
+                    return r;
+                } else if going.is_empty() {
+                    return r;
+                },
+                _ = tokio::time::sleep(late), if n < 3 => {
+                    n += 1;
+                    self.puts_again.fetch_add(1, Relaxed);
+                    going.push(once());
+                }
+            }
+        }
+    }
+    async fn put_tries(&self, key: &str, body: Bytes, only_new: bool) -> io::Result<()> {
         // Long enough for a line of 1 Mbps.
         let limit = Duration::from_secs(30 + body.len() as u64 / 100_000);
         let mut last = None;
