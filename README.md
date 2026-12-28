@@ -44,6 +44,8 @@ Run them with a `lockcheck` build too (`ATTIC_BIN=<path>`), after every change t
 - `bench/readers.sh`: files that grow while others read them.
 - `bench/links.sh <folder on a drive>`: hard links as real programs use them.
 - `bench/mapped.sh`: programs that write through mapped memory, with a stop right after.
+- `bench/keep.sh [MB]`: what is left of the files used every day after a big job wrote its own files and deleted them.
+- `bench/upload.sh [MB]`: how fast changes leave when every upload takes a second and one in ten gets stuck. `VIA=<address>` sends `bench/check.sh` through such a line as well.
 - `bench/daily.sh`: git, SQLite, cargo, a dropped line, a power cut.
 - `bench/gaps.sh`: indexers, the journal's size, a full cache, a full disk.
 - `bench/many.sh`: memory and speed with a million files.

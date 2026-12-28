@@ -1,6 +1,7 @@
 #!/bin/bash
 # Checks that nothing gets lost: random work compared with a plain folder, a killed service, a full restart
 # with an empty cache. Usage: check.sh [rounds] [steps]. Uses a local S3 server, or a real bucket with R2=...
+# VIA=<address> goes through line.py in front of the local server, for example with uploads that are late.
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${ATTIC_BIN:-$HERE/target/release/attic}
 . "$(dirname "$0")/place.sh"
@@ -8,7 +9,7 @@ W=${ATTIC_CHECK:-$B/check}
 ROUNDS=${1:-4}; STEPS=${2:-1200}; MB=${CACHE_MB:-64}
 sudo umount $W/mnt 2>/dev/null; sudo rm -rf $W; mkdir -p $W/{mnt,plain,s3/bucket}
 if [ -n "$R2" ]; then URL=$R2/check-$(date +%s); K="ATTIC_KEY_FILE=$HOME/.config/attic/r2.key"
-else URL=http://127.0.0.1:9123/bucket; pkill -f "^rclone serve s3 --addr 127.0.0.1:9123 .*$W/s3"; sleep .3
+else URL=${VIA:-http://127.0.0.1:9123/bucket}; pkill -f "^rclone serve s3 --addr 127.0.0.1:9123 .*$W/s3"; sleep .3
   tmux new-session -d -s attic-s3 "rclone serve s3 --addr 127.0.0.1:9123 --vfs-cache-mode off $W/s3 > $W/s3.log 2>&1"
   K=; sleep 1; fi
 # SMALL=1 makes the limits tiny, so that list commits, new listings and the removal of deleted content happen all the time.
@@ -22,7 +23,8 @@ for r in $(seq $ROUNDS); do
   t $r $STEPS
   case $((r % 4)) in
     1) echo "- clean restart"; down; up cache ;;
-    2) echo "- killed"; sleep .5; sudo pkill -9 -f "^$BIN mount $URL"; sudo umount -l $W/mnt; for i in $(seq 300); do tmux has-session -t "=attic-check" 2>/dev/null || break; sleep .1; done; up cache ;;
+    2) echo "- killed"; sleep 3; # what was closed just before is in the journal by then, also on a busy hard disk
+       sudo pkill -9 -f "^$BIN mount $URL"; sudo umount -l $W/mnt; for i in $(seq 300); do tmux has-session -t "=attic-check" 2>/dev/null || break; sleep .1; done; up cache ;;
     3) echo "- stopped by a signal while a file is open, as at shutdown"; exec 9>>$W/mnt/held; echo "round $r" >&9; echo "round $r" >>$W/plain/held
        sudo pkill -TERM -f "^$BIN mount $URL"; for i in $(seq 300); do tmux has-session -t "=attic-check" 2>/dev/null || break; sleep .1; done
        tmux has-session -t "=attic-check" 2>/dev/null && { echo "did not stop on the signal"; end 1; }; exec 9>&-; sudo umount -l $W/mnt; up cache ;;

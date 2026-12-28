@@ -500,11 +500,24 @@ fn main() -> io::Result<()> {
             let (warm, c) = (store.clone(), d.cache.clone());
             rt.spawn(async move {
                 // Keep a few connections open while the drive is in use.
-                let mut seen = u64::MAX;
+                let (mut seen, mut filled) = (u64::MAX, u64::MAX);
                 loop {
                     let now = c.touches();
                     if now != seen {
                         warm.warm(8).await;
+                    } else if filled != now && c.unsent.load(Relaxed) == 0 {
+                        // A quiet moment: what a big job pushed out comes back, until a program wants something.
+                        let mut all = true;
+                        for x in c.missing().chunks(4) {
+                            let want: Vec<_> = x.iter().map(|&b| (b, 0, cache::WHOLE)).collect();
+                            all = c.touches() == now && !c.full() && c.ensure(&want).await;
+                            if !all {
+                                break;
+                            }
+                        }
+                        if all {
+                            filled = now;
+                        }
                     }
                     seen = now;
                     tokio::time::sleep(Duration::from_secs(45)).await;
@@ -571,8 +584,8 @@ fn main() -> io::Result<()> {
             // Let an upload under way finish, but do not hold up a shutdown for it.
             let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), d.sending.lock()).await.map(|_| ()) });
             d.stop()?;
-            eprintln!("stopped: {} requests ({} asked twice), {} KB down, {} reads waited, {} pieces and {} blocks fetched, {} of them never used; {}",
-                store.gets.load(Relaxed), store.again.load(Relaxed), store.bytes.load(Relaxed) >> 10, d.cache.stalls.load(Relaxed), d.cache.pieces.load(Relaxed), d.cache.fetched.load(Relaxed), d.cache.unused(), d.status("end").replace('\n', ", "));
+            eprintln!("stopped: {} uploads ({} sent twice), {} requests ({} asked twice), {} KB down, {} reads waited, {} pieces and {} blocks fetched, {} of them never used; {}",
+                store.puts.load(Relaxed), store.puts_again.load(Relaxed), store.gets.load(Relaxed), store.again.load(Relaxed), store.bytes.load(Relaxed) >> 10, d.cache.stalls.load(Relaxed), d.cache.pieces.load(Relaxed), d.cache.fetched.load(Relaxed), d.cache.unused(), d.status("end").replace('\n', ", "));
             std::process::exit(0)
         }
         _ => {

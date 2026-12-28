@@ -66,11 +66,27 @@ The first check after the change took 5.4 s, because it replaced the copies of 3
 
 Why compiling was slow: Linux lets a FUSE drive have only 1% of the usual amount of written data in memory. The linker writes through mapped memory and comes back to the same pages, so half finished pages were sent to the drive again and again, 4 KB at a time: about a million requests every 20 s. Attic now gives itself the share that any disk has. The compile runs were done in turns with the hard disk, at 4 jobs, with the disk cache of the PC emptied before each. Other work on the PC was heavier during the last two hard disk runs, so read the last row as "about equal", not as faster. The 222 s run and the 129 s run were traced. A drive that hangs while it owes 160 MB did not hold up writes to another disk (600 MB in 6 to 17 s, against 5 to 13 s with nothing stuck).
 
-Still open: a build bigger than the cache pushes everything else out of it, and deleting that build then leaves the cache nearly empty.
+### A build beside the files used every day
+
+Same game, on the drive in daily use with its 5 GB cache: read the 2144 MB (2722 files) of build output that are used every day, compile from nothing into a new folder, delete that folder, wait for a quiet moment. 28 and 29 December 2026.
+
+| | Old uploader | New uploader | New uploader, final settings |
+|---|---|---|---|
+| Compile, seconds | 385, 188 | 177, 162 | 161 |
+| Sent during the compile | 1265, 1261 MB | 3220, 3060 MB | 2658 MB |
+| Not sent yet at the end | about 3500 MB | 8, 15 MB | 257 MB |
+| Uploads sent twice | never | 143 of 568, 79 of 581 | 14 of 588 |
+| Brought back in the quiet moment afterwards | 539 MB | 456 MB | 445 MB |
+
+All columns have the new cache rules. Before those, practically everything had to be downloaded again after such a build. Now about four fifths of it stays, and the rest comes back by itself within about two minutes when nobody uses the drive. If the daily work starts before that, it still waits for those files (448 and 612 MB in two runs).
+
+The runs of the old uploader depend on the hour: writers wait when 70% of the cache is not sent yet, and the line was slower for the 385 s run. The hard disk took 129 to 160 s on another part of the day.
+
+`bench/upload.sh 1600`, where one upload in ten gets stuck for 40 s: 163 s before, 50 s now, with 59 MB of memory instead of 33. `bench/keep.sh 900`: the job itself still downloads 294 MB of its own files, because it is bigger than that small cache; the daily files are back after the quiet moment and need no download.
 
 ## How to read this
 
-- "Saved" is not the same promise. Attic's close and fsync mean safe on this PC. JuiceFS by default, and ZeroFS on fsync, wait for the bucket. That explains most of the large gaps in the write tests; "until the bucket has it" is the fair one.
+- "Saved" is not the same promise. Attic's fsync means safe on this PC, and a file that is only closed gets there a moment later. JuiceFS by default, and ZeroFS on fsync, wait for the bucket. That explains most of the large gaps in the write tests; "until the bucket has it" is the fair one.
 - Reads after a write come from this PC, for Attic partly from memory: fio cannot drop the kernel's copy of the cache file. They are left out here.
 - JuiceFS kept its metadata in SQLite, not in Redis as in its published runs. geesefs and ZeroFS ran with nearly standard settings. Attic was tuned on this PC and this line.
 - fio used 1 GB instead of 4 GB. The published numbers of the others come from cloud servers beside their storage and cannot be compared with these.

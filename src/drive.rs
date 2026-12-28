@@ -14,7 +14,7 @@ use std::io::{self, Error, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 
 /// A small file that is being written, kept in memory until it is closed.
@@ -143,6 +143,7 @@ pub struct Drive {
     /// The last log object when the bucket was put in order, plus one.
     tidied: AtomicU32,
     pub sending: tokio::sync::Mutex<()>,
+    flying: tokio::sync::Semaphore,
     dir: PathBuf,
     _lock: File,
 }
@@ -155,8 +156,12 @@ fn io_err(x: Error) -> i32 {
     })
 }
 
-/// Content bytes per object that is sent.
+/// Content per object that is sent, in blocks.
 const SEGMENT: usize = 16;
+/// Objects on their way at once, and the most MB that they may take in memory.
+/// The bucket takes a second or more to confirm each one, and the line would be idle meanwhile.
+const AT_ONCE: usize = 16;
+const FLYING: usize = 64;
 /// Seconds a file must rest before it is sent, and the least time between two uploads of the same block.
 const REST: u32 = 3;
 const AGAIN: u32 = 60;
@@ -285,11 +290,11 @@ impl Drive {
         let d = Drive {
             tree: RwLock::new(Tree::new(list)), cache: Arc::new(cache), journal: journal.clone(), store, bufs: Default::default(), nbufs: 0.into(),
             packs: Mutex::new(Packs { sealed: packs.into_iter().collect(), ..Default::default() }), marks: Mutex::new(m), opens: Default::default(), walks: Default::default(), changed: Default::default(),
-            often: Default::default(), last_commit: 0.into(), limits, messy: false.into(), tidied: 0.into(), sending: Default::default(), dir: dir.into(), _lock: lock,
+            often: Default::default(), last_commit: 0.into(), limits, messy: false.into(), tidied: 0.into(), sending: Default::default(), flying: tokio::sync::Semaphore::new(FLYING), dir: dir.into(), _lock: lock,
         };
         if !clean {
             // An object of the program that crashed may still arrive in the bucket. Its number is not used again.
-            d.marks.lock().unwrap().seg += 64;
+            d.marks.lock().unwrap().seg += 256;
         }
         if clean {
             journal.begin();
@@ -1057,50 +1062,72 @@ impl Drive {
     /// Sends what is ready. hurry: do not wait for files to rest. Returns whether anything was sent.
     pub async fn send(self: &Arc<Self>, hurry: bool) -> io::Result<bool> {
         let _one = self.sending.lock().await;
+        // The blocks on their way. One that changes meanwhile waits for its turn: whichever upload arrived last would count.
+        let mut going = HashSet::new();
+        let mut queue = self.ready_to_send(hurry, &going).await?;
+        let any = !queue.is_empty();
+        let mut jobs: JoinSet<(Vec<u32>, io::Result<()>)> = JoinSet::new();
+        let mut failed: Option<Error> = None;
+        // What changes meanwhile goes along, so that one slow upload does not hold up the rest. But the bucket
+        // must hear about it all before long.
+        let mut again = tokio::time::interval(Duration::from_secs(1));
+        again.reset();
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            while failed.is_none() && jobs.len() < AT_ONCE && !queue.is_empty() {
+                let part: Vec<u32> = queue.drain(..SEGMENT.min(queue.len())).collect();
+                going.extend(&part);
+                let me = self.clone();
+                jobs.spawn(async move {
+                    let r = me.send_blocks(&part).await;
+                    (part, r)
+                });
+            }
+            tokio::select! {
+                r = jobs.join_next() => match r {
+                    Some(r) => {
+                        let (part, r) = r.map_err(Error::other)?;
+                        part.iter().for_each(|b| _ = going.remove(b));
+                        failed = r.err().or(failed);
+                    }
+                    None => break,
+                },
+                _ = again.tick(), if queue.is_empty() && failed.is_none() && Instant::now() < until => match self.ready_to_send(hurry, &going).await {
+                    Ok(more) => queue = more,
+                    Err(x) => failed = Some(x),
+                }
+            }
+        }
+        if let Some(x) = failed {
+            let (packed, rest): (Vec<u32>, Vec<u32>) = queue.into_iter().partition(|&b| self.is_packed(b));
+            self.cache.waiting.lock().unwrap().extend(rest);
+            self.packs.lock().unwrap().sealed.extend(packed.into_iter().map(|b| (b, vec![])));
+            return Err(x);
+        }
+        Ok(self.commit(hurry).await? || any)
+    }
+    /// The blocks that can go now, packed ones first, but none of those on their way.
+    async fn ready_to_send(self: &Arc<Self>, hurry: bool, going: &HashSet<u32>) -> io::Result<Vec<u32>> {
         let now = self.cache.seconds();
-        let asked = hurry;
         let hurry = hurry || self.cache.unsent.load(Relaxed) > self.cache.limit.load(Relaxed) / 3 || self.cache.full();
         let me = self.clone();
         let mut ready = tokio::task::spawn_blocking(move || me.seal_packs(now, hurry)).await.map_err(Error::other)??;
         let packed = ready.len();
-        {
-            let mut w = self.cache.waiting.lock().unwrap();
-            w.retain(|&b| {
-                let x = self.cache.at(b);
-                if x.dirty.load(Acquire) != DIRTY {
-                    return false;
-                }
-                let (wrote, sent) = (x.wrote.load(Relaxed), x.sent.load(Relaxed));
-                let go = hurry || wrote + REST <= now && (sent == 0 || sent + AGAIN <= now);
-                if go {
-                    ready.push(b);
-                }
-                !go
-            });
-        }
+        self.cache.waiting.lock().unwrap().retain(|&b| {
+            let x = self.cache.at(b);
+            if x.dirty.load(Acquire) != DIRTY {
+                return false;
+            }
+            let (wrote, sent) = (x.wrote.load(Relaxed), x.sent.load(Relaxed));
+            let go = !going.contains(&b) && (hurry || wrote + REST <= now && (sent == 0 || sent + AGAIN <= now));
+            if go {
+                ready.push(b);
+            }
+            !go
+        });
         ready[packed..].sort_unstable();
         ready.dedup();
-        let any = !ready.is_empty();
-        let mut jobs: JoinSet<io::Result<()>> = JoinSet::new();
-        let mut failed: Option<Error> = None;
-        for part in ready.chunks(SEGMENT) {
-            if jobs.len() >= 4 && let Some(r) = jobs.join_next().await {
-                failed = r.map_err(Error::other)?.err().or(failed);
-            }
-            if failed.is_some() {
-                self.cache.waiting.lock().unwrap().extend(part.iter().filter(|&&b| !self.is_packed(b)));
-                self.packs.lock().unwrap().sealed.extend(part.iter().filter(|&&b| self.is_packed(b)).map(|&b| (b, vec![])));
-                continue;
-            }
-            jobs.spawn(self.clone().send_blocks(part.to_vec()));
-        }
-        while let Some(r) = jobs.join_next().await {
-            failed = r.map_err(Error::other)?.err().or(failed);
-        }
-        if let Some(x) = failed {
-            return Err(x);
-        }
-        Ok(self.commit(asked).await? || any)
+        Ok(ready)
     }
     fn is_packed(&self, b: u32) -> bool {
         self.cache.key_of(b).is_none()
@@ -1195,9 +1222,12 @@ impl Drive {
     }
 
     /// Sends some blocks as one object.
-    async fn send_blocks(self: Arc<Self>, blocks: Vec<u32>) -> io::Result<()> {
-        let me = self.clone();
+    async fn send_blocks(self: &Arc<Self>, blocks: &[u32]) -> io::Result<()> {
+        // Room for the worst case first; what compressing saves is for the next one.
+        let mut room = self.flying.acquire_many(SEGMENT as u32).await.map_err(Error::other)?;
+        let (me, blocks) = (self.clone(), blocks.to_vec());
         let (body, parts) = tokio::task::spawn_blocking(move || me.build(&blocks)).await.map_err(Error::other)?;
+        drop(room.split(SEGMENT.saturating_sub((body.len() >> 20) + 1)));
         if parts.is_empty() {
             return Ok(());
         }
