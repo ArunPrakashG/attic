@@ -1,0 +1,21 @@
+{
+ "name": "Attic",
+ "short_name": "Attic",
+ "description": "Attic looks like a folder on your PC. The files live in your own Cloudflare R2 or AWS S3 storage and download only when you open them.",
+ "start_url": "/",
+ "display": "browser",
+ "background_color": "#ffffff",
+ "theme_color": "#12151b",
+ "icons": [
+  {
+   "src": "/icon-192.png",
+   "sizes": "192x192",
+   "type": "image/png"
+  },
+  {
+   "src": "/icon-512.png",
+   "sizes": "512x512",
+   "type": "image/png"
+  }
+ ]
+}

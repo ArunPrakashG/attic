@@ -74,6 +74,7 @@ shuf -n 300 --random-source=<(yes) $D/all.txt > $D/rnd.txt
 CAP="timeout ${CAP_S:-300}" # no job may take longer than this
 serial() { $CAP bash -c 'cd "$1" && while read -r f; do cat "$f"; done < "$2"' - $M $1; }
 seek() { for k in 401 13 333 77 250 498 160 45 290 120; do dd if=$M/big.bin bs=64k count=1 skip=$((k * 16 + 5)) status=none; done; }
+pall() { $CAP sh -c "cd $M && tr '\n' '\0' < $D/all.txt | xargs -0 -P32 -n16 cat"; }
 for j in $JOBS; do case $j in
   load) # copies the test data in, then waits until all of it is in the bucket
     [ $W = juicefs ] && [ ! -e $D/juicefs.db ] && ( eval "export $awsenv"; $JFS format --storage s3 --bucket $URL --compress zstd --trash-days 0 sqlite3://$D/juicefs.db juicefs 2>&1 | grep -iE 'error|fatal|formatted' )
@@ -106,6 +107,10 @@ for j in $JOBS; do case $j in
   bighead) start; t "first 1 MB of a 512 MB file" head -c 1M $M/big.bin ;;
   bigfull) start; t "whole 512 MB file" cat $M/big.bin ; rss ;;
   bigseek) start; t "10 jumps inside the big file" seek ;;
+  kept) # everything is in the cache on this PC; memory is emptied before each job, so it all comes from the cache's disk
+    [ $W = disk ] || { start; cat $M/big.bin >/dev/null; sh -c "cd $M && tr '\n' '\0' < $D/all.txt | xargs -0 -P32 -n16 cat" >/dev/null; }
+    for r in 1 2 3; do for k in "list every folder:$CAP ls -lR $M" "open one small file:cat $M/$(sed -n 7000p $D/all.txt)" "1,000 small files, one by one:serial $D/1k.txt" "10,000 small files, 32 at once:pall" "300 scattered files:serial $D/rnd.txt" "first 1 MB of a 512 MB file:head -c 1M $M/big.bin" "whole 512 MB file:cat $M/big.bin" "10 jumps inside the big file:seek"; do
+      start keep; sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; sleep 1; t "kept: ${k%%:*}" ${k#*:}; done; done; rss ;;
   warm) [ $W = geesefs ] && continue # it writes a file to disk only after several reads, so there is nothing to measure
     start; cat $M/big.bin >/dev/null; sh -c "cd $M && tr '\n' '\0' < $D/all.txt | xargs -0 -P32 -n16 cat" >/dev/null; start keep
     t "cached: 512 MB file" cat $M/big.bin; t "cached: 10,000 small files" serial $D/all.txt; t "cached: list every folder" $CAP ls -lR $M; rss ;;

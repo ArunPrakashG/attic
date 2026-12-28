@@ -18,6 +18,21 @@ One PC (23 GB of memory, cache on its SSD), home line of 158 Mbps down and 278 u
 | Own memory after that (MB) | 7 | 498 | 180 | 528 | 113 |
 | Save 700 MB until the bucket has it (2 rounds) | 30, 30 | 44, 45 | 95, 77 | 438, 220 | - |
 
+## Attic not cached, cached, and a hard disk, seconds
+
+Cached: a new mount that keeps its cache on the SSD, memory cleared before each round, middle of three (`race.sh` job `kept`). Hard disk: the same files on the PC's own disk, memory cleared.
+
+| Job | Not cached | Cached | Hard disk |
+|---|---|---|---|
+| List every folder | 0.23 | 0.26 | 0.11 |
+| Open one small file | 0.12 | 0.01 | 0.02 |
+| 1,000 small files, one by one | 1.5 | 1.04 | 1.4 |
+| 10,000 small files, 32 at once | 1.8 | 0.52 | 8.0 |
+| 300 scattered files | 2.1 | 0.41 | 1.7 |
+| 10 jumps inside a 512 MB file | 0.99 | 0.02 | 0.14 |
+| First 1 MB of a 512 MB file | 0.21 | 0.01 | 0.05 |
+| Whole 512 MB file | 26.5 | 0.39 | 4.1 |
+
 ## The tests that others publish (`theirs.sh`), both rounds where there were two
 
 | Test | Attic | ZeroFS | JuiceFS, sends later | JuiceFS, default (1 round) | geesefs | Plain SSD (1 round) |
