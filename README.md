@@ -47,3 +47,4 @@ Run them with a `lockcheck` build too (`ATTIC_BIN=<path>`), after every change t
 - `bench/many.sh`: memory and speed with a million files.
 - `bench/work.sh`: real commands (git, grep, python, a site build) on a big drive, each with an empty cache.
 - `bench/race.sh`: the same jobs for Attic, JuiceFS, ZeroFS, geesefs and rclone.
+- `bench/theirs.sh`: the tests that those projects publish about themselves. The latest numbers are in `bench/RESULTS.md`.
