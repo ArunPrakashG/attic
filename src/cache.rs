@@ -11,10 +11,10 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering::*};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, oneshot};
 
@@ -130,6 +130,11 @@ pub struct Cache {
     pub guard: RwLock<()>,
     /// Files, by first block number, that the kernel reads directly.
     pub pinned: Mutex<HashSet<u32>>,
+    /// Files whose content the kernel was given at some time. A program can have such a file mapped long after it
+    /// closed it, so nothing may be punched out of these. They are dropped as a whole, and an old map keeps the old file.
+    shown: Mutex<HashSet<u32>>,
+    /// Where the drive is mounted.
+    pub mount: OnceLock<PathBuf>,
     prefetch_slots: Arc<Semaphore>,
     small_slots: Arc<Semaphore>,
     rt: tokio::runtime::Handle,
@@ -169,6 +174,8 @@ pub struct Cache {
 }
 
 const PACKED_FILE: u32 = NONE;
+/// The mode of a content file that the kernel was given.
+const SHOWN: u32 = 0o444;
 
 fn punch(f: &File, pos: u64, len: u64) {
     unsafe {
@@ -240,7 +247,7 @@ impl Cache {
         let small = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("small"))?;
         Ok(Cache {
             store, journal, list, dir: dir.into(), small, large: Default::default(), t: Table::new(MAX_BLOCKS)?, met: Table::new(MAX_BLOCKS / GROUP as usize / 64)?, land: std::array::from_fn(|_| Mutex::new(())), order: vec![],
-            clock: 1.into(), began: Instant::now(), waiters: Default::default(), predict: Default::default(), guard: RwLock::new(()), pinned: Default::default(),
+            clock: 1.into(), began: Instant::now(), waiters: Default::default(), predict: Default::default(), guard: RwLock::new(()), pinned: Default::default(), shown: Default::default(), mount: OnceLock::new(),
             prefetch_slots: Arc::new(Semaphore::new(8)), small_slots: Arc::new(Semaphore::new(48)), rt, count: 0.into(), loose: 0.into(), blind: 0.into(), readers: 0.into(), lone: 0.into(), missed: 0.into(), budget: (budget / BLOCK).max(16) as u32, limit: ((budget / BLOCK).max(16) as u32).into(), low: false.into(), stuck: false.into(),
             evicting: false.into(), learn, unsent: 0.into(), waiting: Default::default(), arrived: Default::default(), arrivals: 0.into(), written: Default::default(), doomed: Default::default(),
             stalls: 0.into(), fetched: 0.into(), pieces: 0.into(),
@@ -272,6 +279,11 @@ impl Cache {
     /// What is here, in blocks.
     pub fn held(&self) -> u32 {
         self.count.load(Relaxed) + self.loose.load(Relaxed) / PIECES
+    }
+    /// Makes a block count as just used.
+    pub fn used(&self, b: u32) -> bool {
+        self.t[b].stamp.store(self.clock.load(Relaxed), Relaxed);
+        true
     }
     fn landing(&self, b: u32) -> MutexGuard<'_, ()> {
         self.land[b as usize % self.land.len()].lock().unwrap()
@@ -321,15 +333,23 @@ impl Cache {
             let runs = self.list.runs(first);
             if runs.is_empty() {
                 fs::remove_file(f.path())?;
-            } else if !clean {
+                continue;
+            }
+            let mut shown = f.metadata()?.permissions().mode() & 0o777 == SHOWN;
+            if !clean {
                 let file = self.file(first)?;
-                for (from, to) in filled(&file)? {
-                    for k in (from / BLOCK) as u32..to.div_ceil(BLOCK) as u32 {
-                        if !runs.iter().any(|r| k >= r.k0 && k - r.k0 < r.count && self.present(r.b0 + k - r.k0)) {
-                            punch(&file, k as u64 * BLOCK, BLOCK);
-                        }
-                    }
+                let here = |k: u32| runs.iter().any(|r| k >= r.k0 && k - r.k0 < r.count && self.present(r.b0 + k - r.k0));
+                let blocks: Vec<u32> = filled(&file)?.into_iter().flat_map(|(from, to)| (from / BLOCK) as u32..to.div_ceil(BLOCK) as u32).collect();
+                if !shown {
+                    blocks.into_iter().filter(|&k| !here(k)).for_each(|k| punch(&file, k as u64 * BLOCK, BLOCK));
+                } else if !blocks.iter().all(|&k| here(k)) {
+                    // Programs from before the crash can still have it mapped, so a new file takes over what is needed.
+                    self.renew(first, &file, blocks.into_iter().filter(|&k| here(k)))?;
+                    shown = false;
                 }
+            }
+            if shown {
+                self.shown.get_mut().unwrap().insert(first);
             }
         }
         let next = self.list.next.load(Relaxed);
@@ -425,6 +445,59 @@ impl Cache {
         self.count.fetch_add(1, Relaxed);
         self.dirtied(b);
         b
+    }
+
+    /// Notes that the kernel gets this file. The mode of the file says it too, for the time after a crash.
+    pub fn show(&self, first: u32, f: &File) -> io::Result<()> {
+        if self.shown.lock().unwrap().insert(first) && let Err(x) = f.set_permissions(fs::Permissions::from_mode(SHOWN)) {
+            self.shown.lock().unwrap().remove(&first);
+            return Err(x);
+        }
+        Ok(())
+    }
+    /// Puts a new file with only these blocks in the place of a content file.
+    fn renew(&self, first: u32, old: &File, keep: impl Iterator<Item = u32>) -> io::Result<()> {
+        let (path, new) = (self.dir.join("f").join(first.to_string()), self.dir.join("f").join(format!("{first}.new")));
+        let (f, end) = (File::create(&new)?, old.metadata()?.len());
+        for k in keep {
+            let (mut at, to) = (k as i64 * BLOCK as i64, ((k as u64 + 1) * BLOCK).min(end) as i64);
+            while at < to {
+                let mut out = at;
+                match unsafe { libc::copy_file_range(old.as_raw_fd(), &mut at, f.as_raw_fd(), &mut out, (to - at) as usize, 0) } {
+                    0 => break,
+                    n if n < 0 => return Err(io::Error::last_os_error()),
+                    _ => {}
+                }
+            }
+        }
+        f.set_len(end)?;
+        f.sync_all()?;
+        fs::rename(&new, &path)?;
+        self.large.lock().unwrap().remove(&first);
+        Ok(())
+    }
+    /// Which of the files that the kernel was given are mapped by a program right now. Dropping those would free nothing.
+    fn mapped(&self) -> HashSet<u32> {
+        let mut v = HashSet::new();
+        let shown: Vec<u32> = { let pinned = self.pinned.lock().unwrap(); self.shown.lock().unwrap().iter().filter(|x| !pinned.contains(x)).copied().collect() };
+        let Some(at) = self.mount.get().filter(|_| !shown.is_empty()).and_then(|m| m.to_str()) else { return v };
+        let at = at.replace('\\', "\\134").replace(' ', "\\040").replace('\t', "\\011").replace('\n', "\\012");
+        let table = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        let Some(dev) = table.lines().rev().map(|l| l.split(' ').collect::<Vec<_>>()).find(|w| w.get(4) == Some(&at.as_str())).and_then(|w| {
+            let (a, b) = w[2].split_once(':')?;
+            Some(format!("{:02x}:{:02x}", a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))
+        }) else { return v };
+        let inodes: HashMap<u64, u32> = shown.into_iter().filter_map(|f| Some((self.list.owner(f)? as u64 + 1, f))).collect();
+        for p in fs::read_dir("/proc").into_iter().flatten().flatten().filter(|p| p.file_name().as_encoded_bytes()[0].is_ascii_digit()) {
+            // A path in there can be anything, so this is not always text.
+            for l in fs::read(p.path().join("maps")).unwrap_or_default().split(|&c| c == b'\n') {
+                let mut w = l.split(|&c| c == b' ').skip(3);
+                if w.next() == Some(dev.as_bytes()) && let Some(f) = w.next().and_then(|i| std::str::from_utf8(i).ok()?.parse().ok()).and_then(|i: u64| inodes.get(&i)) {
+                    v.insert(*f);
+                }
+            }
+        }
+        v
     }
 
     pub fn file(&self, first: u32) -> io::Result<Arc<File>> {
@@ -589,6 +662,7 @@ impl Cache {
             None => self.list.clear(blocks),
             Some(first) => {
                 self.large.lock().unwrap().remove(&first);
+                self.shown.lock().unwrap().remove(&first);
                 self.written.lock().unwrap().files.remove(&first);
                 self.doomed.lock().unwrap().push(first);
             }
@@ -1197,6 +1271,9 @@ impl Cache {
             });
         }
     }
+    fn blocks_of(&self, first: u32) -> Vec<u32> {
+        self.list.runs(first).iter().flat_map(|r| r.b0..r.b0 + r.count).collect()
+    }
     fn evict(&self) -> io::Result<()> {
         // Counted in pieces, since many blocks are here only in part.
         let goal = self.held().saturating_sub(self.limit.load(Relaxed) / 10 * 9) * PIECES;
@@ -1204,6 +1281,7 @@ impl Cache {
         let mut old: Vec<(u32, u32)> = self.met().filter(|&b| (self.present(b) || in_part(b)) && self.t[b].dirty.load(Acquire) == CLEAN).map(|b| (self.t[b].stamp.load(Relaxed), b)).collect();
         old.sort_unstable();
         let (mut gone, mut loose, mut sum) = (vec![], vec![], 0);
+        let (mapped, mut looked, mut whole) = (self.mapped(), HashSet::new(), vec![]);
         {
             let _g = self.guard.write().unwrap();
             let pinned = self.pinned.lock().unwrap();
@@ -1212,13 +1290,27 @@ impl Cache {
                     break;
                 }
                 let x = &self.t[b];
+                let place = self.list.place(b);
+                let first = place.key.wrapping_sub(1);
+                if place.key != PACKED && self.shown.lock().unwrap().contains(&first) {
+                    if !looked.insert(first) || pinned.contains(&first) || mapped.contains(&first) {
+                        continue;
+                    }
+                    let all = self.blocks_of(first);
+                    if all.iter().any(|&b| ![ABSENT, PRESENT].contains(&self.t[b].state.load(Acquire)) || self.t[b].dirty.load(Acquire) != CLEAN) {
+                        continue;
+                    }
+                    let ours: Vec<(u32, Loc)> = all.into_iter().filter(|&b| self.t[b].state.compare_exchange(PRESENT, INFLIGHT, AcqRel, Acquire).is_ok()).map(|b| (b, self.list.place(b).loc)).collect();
+                    sum += ours.len() as u32 * PIECES;
+                    whole.push((first, ours));
+                    continue;
+                }
                 if in_part(b) {
                     sum += x.parts.load(Relaxed).count_ones();
                     loose.push(b);
                     continue;
                 }
-                let place = self.list.place(b);
-                if place.key != PACKED && pinned.contains(&(place.key - 1)) || x.dirty.load(Acquire) != CLEAN {
+                if place.key != PACKED && pinned.contains(&first) || x.dirty.load(Acquire) != CLEAN {
                     continue;
                 }
                 if x.state.compare_exchange(PRESENT, INFLIGHT, AcqRel, Acquire).is_ok() {
@@ -1236,8 +1328,34 @@ impl Cache {
             }
         }
         // On the disk, the journal must know before the content goes.
-        self.journal.add(|v| gone.iter().for_each(|x| Rec::Gone(x.0).put(v)));
+        self.journal.add(|v| gone.iter().chain(whole.iter().flat_map(|w| &w.1)).for_each(|x| Rec::Gone(x.0).put(v)));
         let r = self.sync(true);
+        for (first, ours) in &whole {
+            {
+                let _g = self.guard.write().unwrap();
+                let all = self.blocks_of(*first);
+                // It may have been changed, cut or deleted in the meantime. What is new in it then keeps all of it here.
+                let same: Vec<bool> = ours.iter().map(|&(b, l)| self.unchanged(b, l)).collect();
+                let mine: HashSet<u32> = ours.iter().zip(&same).filter(|x| *x.1).map(|x| x.0.0).collect();
+                let drop = r.is_ok() && all.iter().all(|b| (mine.contains(b) || self.t[*b].state.load(Acquire) == ABSENT) && self.t[*b].dirty.load(Acquire) == CLEAN)
+                    && fs::remove_file(self.dir.join("f").join(first.to_string())).is_ok();
+                if drop {
+                    self.large.lock().unwrap().remove(first);
+                    self.shown.lock().unwrap().remove(first);
+                    all.iter().for_each(|&b| self.no_parts(b));
+                }
+                for (&(b, _), &same) in ours.iter().zip(&same) {
+                    if drop || !same {
+                        self.count.fetch_sub(1, Relaxed);
+                    }
+                    if same {
+                        self.no_parts(b);
+                        self.t[b].state.store(if drop { ABSENT } else { PRESENT }, Release);
+                    }
+                }
+            }
+            ours.iter().for_each(|x| self.wake(x.0, true));
+        }
         for &(b, l) in &gone {
             {
                 let _g = self.guard.write().unwrap();
