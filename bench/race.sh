@@ -78,8 +78,23 @@ for j in $JOBS; do case $j in
   load) # copies the test data in, then waits until all of it is in the bucket
     [ $W = juicefs ] && [ ! -e $D/juicefs.db ] && ( eval "export $awsenv"; $JFS format --storage s3 --bucket $URL --compress zstd --trash-days 0 sqlite3://$D/juicefs.db juicefs 2>&1 | grep -iE 'error|fatal|formatted' )
     LOAD=1 start; t "copy everything in" cp -r $D/origin/plain/. $M/
-    a=$(now); if [ $W = juicefs ]; then while [ "$(awk '/^juicefs_staging_blocks /{print $2}' $M/.stats)" != 0 ]; do sleep 1; done; elif [ $W = zerofs ]; then ( eval "export $awsenv"; $ZFS flush -c $D/zerofs.toml ); elif [ $W = attic ]; then sudo $HERE/target/release/attic sync $C; else sync -f $M; fi
+    a=$(now); if [ $W = juicefs ]; then while [ "$(awk '/^juicefs_staging_blocks /{print $2}' $M/.stats)" != 0 ]; do sleep 1; done; elif [ $W = zerofs ]; then ( eval "export $awsenv"; $ZFS flush -c $D/zerofs.toml ); elif [ $W = attic ]; then sudo $ATTIC_BIN sync $C; else sync -f $M; fi
     echo "$W then until all is in the bucket: $(awk "BEGIN{print $(now) - $a}") s"; rss; echo "$W holds $(find $M -type f | wc -l) files" ;;
+  save) # copies the test data into a new folder of a drive that is in use, waits until the bucket has it, then removes it
+    LOAD=1 start; S=save-$(date +%s); want=$(find $D/origin/plain/ -type f -printf '%s\n' | awk '{s+=$1} END{print s}')
+    find $D/origin/plain/ -type f -print0 | xargs -0 cat >/dev/null; mkdir $M/$S; b0=$(now); t "save 10,000 files and 512 MB" cp -r $D/origin/plain/. $M/$S/
+    case $W in
+      juicefs) while [ "$(awk '/^juicefs_staging_blocks /{print $2}' $M/.stats)" != 0 ]; do sleep .5; done ;;
+      zerofs) ( eval "export $awsenv"; $ZFS flush -c $D/zerofs.toml ) ;;
+      attic) sudo $ATTIC_BIN sync $C ;;
+      geesefs) ( eval "export $(rcenv)"; for i in $(seq 300); do [ "$(rclone size --json T:$RPATH/$S | sed 's/.*"bytes":\([0-9]*\).*/\1/')" -ge $want ] && break; sleep 1; done ) ;;
+    esac
+    printf '%s %-34s %8.2f s\n' $W "save, until the bucket has it" $(awk "BEGIN{print $(now) - $b0}") | tee -a $D/results.txt; rss
+    [ "$(find $M/$S -type f | wc -l)" = "$(find $D/origin/plain/ -type f | wc -l)" ] || echo "  error: files are missing"
+    rm -rf "${M:?}/${S:?}"; [ $W = attic ] && sudo $ATTIC_BIN sync $C ;;
+  theirs-*) # one of the tests in theirs.sh, in a new folder of a drive that is in use. WB=1: JuiceFS sends in the background, as Attic does
+    LOAD=$WB start; S=exam-$(date +%s); mkdir $M/$S || exit 1; bash $HERE/bench/theirs.sh ${j#theirs-} $M/$S; rss
+    timeout 120 rm -rf "${M:?}/${S:?}"; [ $W = attic ] && sudo $ATTIC_BIN sync $C ;;
   list) start; t "list every folder" $CAP ls -lR $M ;;
   first) start; t "open one small file" cat "$M/$(sed -n 7000p $D/all.txt)" ;;
   serial1k) start; t "1,000 small files, one by one" serial $D/1k.txt ;;
@@ -91,8 +106,9 @@ for j in $JOBS; do case $j in
   bighead) start; t "first 1 MB of a 512 MB file" head -c 1M $M/big.bin ;;
   bigfull) start; t "whole 512 MB file" cat $M/big.bin ; rss ;;
   bigseek) start; t "10 jumps inside the big file" seek ;;
-  warm) start; cat $M/big.bin >/dev/null; sh -c "cd $M && tr '\n' '\0' < $D/all.txt | xargs -0 -P32 -n16 cat" >/dev/null; start keep
-    t "cached: 512 MB file" cat $M/big.bin; t "cached: 10,000 small files" serial $D/all.txt; t "cached: list every folder" ls -lR $M; rss ;;
+  warm) [ $W = geesefs ] && continue # it writes a file to disk only after several reads, so there is nothing to measure
+    start; cat $M/big.bin >/dev/null; sh -c "cd $M && tr '\n' '\0' < $D/all.txt | xargs -0 -P32 -n16 cat" >/dev/null; start keep
+    t "cached: 512 MB file" cat $M/big.bin; t "cached: 10,000 small files" serial $D/all.txt; t "cached: list every folder" $CAP ls -lR $M; rss ;;
 esac; done
 stop
 exit 0
