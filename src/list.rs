@@ -78,6 +78,8 @@ pub struct List {
     pub next: AtomicU32,
     next_id: AtomicU32,
     pub items: AtomicI64,
+    /// How many of them are further names of a file.
+    links: AtomicI64,
     /// The size of all files, in 4 KiB units.
     pub units: AtomicI64,
 }
@@ -136,6 +138,7 @@ impl List {
             BEGIN;
             CREATE TABLE IF NOT EXISTS nodes(id INTEGER PRIMARY KEY, parent INTEGER, mode INTEGER, first INTEGER, aux INTEGER, size INTEGER, mtime INTEGER, name BLOB);
             CREATE INDEX IF NOT EXISTS names ON nodes(parent, name);
+            CREATE INDEX IF NOT EXISTS links ON nodes(first) WHERE mode=8192;
             CREATE TABLE IF NOT EXISTS runs(b0 INTEGER PRIMARY KEY, count INTEGER, first INTEGER, k0 INTEGER, id INTEGER);
             CREATE INDEX IF NOT EXISTS files ON runs(first, k0);
             CREATE TABLE IF NOT EXISTS blocks(b INTEGER PRIMARY KEY, seg INTEGER, off INTEGER, clen INTEGER, rlen INTEGER, cuts BLOB);
@@ -147,9 +150,10 @@ impl List {
         let db = Db { c, loaded: VecDeque::new(), owner: (NONE, NONE) };
         let last: u32 = db.one("SELECT max(id) FROM nodes", [], |r| r.get::<_, Option<u32>>(0)).flatten().unwrap_or(0);
         let (items, units) = (db.meta(ITEMS), db.meta(UNITS));
+        let links: i64 = db.one("SELECT count(*) FROM nodes WHERE mode=8192", [], |r| r.get(0)).unwrap_or(0);
         Ok(List {
             db: Mutex::new(db), slots: Table::new(MAX_BLOCKS)?, version: Table::new(MAX_BLOCKS / GROUP as usize)?, groups, near: (0..NEAR).map(|_| Mutex::new(None)).collect(),
-            runs: Default::default(), next: 0.into(), next_id: (last + 1).into(), items: items.into(), units: units.into(),
+            runs: Default::default(), next: 0.into(), next_id: (last + 1).into(), items: items.into(), links: links.into(), units: units.into(),
         })
     }
     fn db(&self) -> MutexGuard<'_, Db> {
@@ -208,6 +212,20 @@ impl List {
     pub fn has_kids(&self, dir: u32) -> bool {
         self.db().one("SELECT 1 FROM nodes WHERE parent=? AND id!=0 LIMIT 1", [dir], |_| Ok(())).is_some()
     }
+    /// The further names of a file, oldest first.
+    pub fn links(&self, id: u32) -> Vec<u32> {
+        if self.links.load(Acquire) == 0 {
+            return vec![];
+        }
+        self.db().all("SELECT id FROM nodes WHERE first=? AND mode=8192 ORDER BY id", [id], |r| r.get(0))
+    }
+    /// How many names a file has.
+    pub fn names(&self, id: u32) -> u32 {
+        if self.links.load(Acquire) == 0 {
+            return 1;
+        }
+        self.db().one("SELECT count(*) FROM nodes WHERE first=? AND mode=8192", [id], |r| r.get::<_, u32>(0)).unwrap_or(0) + 1
+    }
     pub fn create(&self, n: Node, name: &[u8]) -> u32 {
         let id = self.next_id.fetch_add(1, Relaxed);
         let db = self.db();
@@ -218,6 +236,7 @@ impl List {
         db.run("INSERT OR REPLACE INTO nodes VALUES(?, ?, ?, ?, ?, ?, ?, ?)", params![id, n.parent, n.mode, n.first, n.aux, n.size as i64, n.mtime, name]);
         self.items.fetch_add(1, Relaxed);
         self.units.fetch_add(units(n), Relaxed);
+        self.links.fetch_add(n.is_link() as i64, AcqRel);
         self.remember(id, n, name);
     }
     /// Everything but the name and the folder.
@@ -254,6 +273,7 @@ impl List {
         db.run("DELETE FROM nodes WHERE id=?", [id]);
         self.items.fetch_sub(1, Relaxed);
         self.units.fetch_sub(units(&n), Relaxed);
+        self.links.fetch_sub(n.is_link() as i64, AcqRel);
         self.forget(id);
         n.is_large().then(|| (n.first, self.drop_runs_in(db, n.first)))
     }
@@ -424,6 +444,7 @@ impl List {
                     }
                     self.items.fetch_sub(1, Relaxed);
                     self.units.fetch_sub(units(&old), Relaxed);
+                    self.links.fetch_sub(old.is_link() as i64, AcqRel);
                 }
                 self.next_id.fetch_max(id + 1, Relaxed);
                 self.insert(&db, id, &n, name);
@@ -468,6 +489,12 @@ impl List {
         // These were only alive for a program that is gone now.
         let mut fixed: Vec<u32> = self.db().all("SELECT id FROM nodes WHERE parent=?", [NONE], |r| r.get(0));
         fixed.iter().for_each(|&id| drop(self.kill(id)));
+        // A further name of a file that is not there leads nowhere.
+        if !touched.is_empty() && self.links.load(Acquire) > 0 {
+            let lost: Vec<u32> = self.db().all("SELECT l.id FROM nodes l LEFT JOIN nodes f ON f.id=l.first WHERE l.mode=8192 AND (f.id IS NULL OR f.mode=8192)", [], |r| r.get(0));
+            lost.iter().for_each(|&id| drop(self.kill(id)));
+            fixed.extend(lost);
+        }
         for &id in touched {
             let Some((n, name)) = self.row(id).filter(|_| id != ROOT) else { continue };
             let twice = self.db().one("SELECT 1 FROM nodes WHERE parent=? AND name=? AND id!=?", params![n.parent, name, id], |_| Ok(())).is_some();

@@ -18,7 +18,7 @@ The key file has the key id on line 1 and the secret on line 2, and mode 600.
 - The list of files takes at most about 60 MB of memory, however many files there are. `list=<MB>` after the cache size of `attic mount` changes that; 16 is enough for a million files, a little slower.
 - Space of deleted and replaced files in the bucket is freed in the background, once the drive has been quiet for a while.
 - While the drive is off, its folder is locked, so that nothing lands on this PC unnoticed.
-- One PC at a time. No hard links and no extended attributes.
+- One PC at a time. No extended attributes.
 
 ## How it works
 

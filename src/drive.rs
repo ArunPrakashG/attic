@@ -130,6 +130,8 @@ pub struct Drive {
     marks: Mutex<Marks>,
     /// How many programs have a file open.
     opens: Mutex<HashMap<u32, u32>>,
+    /// How many folders are being read, and the further names that became a file's only one meanwhile.
+    walks: Mutex<(u32, HashMap<u32, u32>)>,
     /// Large files whose new size and time are not in the journal yet.
     changed: Mutex<HashSet<u32>>,
     /// How often small files that are open now were synced.
@@ -282,7 +284,7 @@ impl Drive {
         fs::write(&home, store.address())?;
         let d = Drive {
             tree: RwLock::new(Tree::new(list)), cache: Arc::new(cache), journal: journal.clone(), store, bufs: Default::default(), nbufs: 0.into(),
-            packs: Mutex::new(Packs { sealed: packs.into_iter().collect(), ..Default::default() }), marks: Mutex::new(m), opens: Default::default(), changed: Default::default(),
+            packs: Mutex::new(Packs { sealed: packs.into_iter().collect(), ..Default::default() }), marks: Mutex::new(m), opens: Default::default(), walks: Default::default(), changed: Default::default(),
             often: Default::default(), last_commit: 0.into(), limits, messy: false.into(), tidied: 0.into(), sending: Default::default(), dir: dir.into(), _lock: lock,
         };
         if !clean {
@@ -751,13 +753,83 @@ impl Drive {
             Rec::Loc(b, Loc::default()).put(v);
         }));
     }
-    /// Takes a file out of the tree. Returns a large file's blocks to forget, when nobody has it open.
-    fn drop_node(&self, t: &Tree, id: u32) -> Option<(u32, Vec<Run>)> {
+    /// Gives a file one more name.
+    pub fn link(&self, id: u32, dir: u32, name: &[u8]) -> Res<()> {
+        if name.len() > 255 {
+            return Err(libc::ENAMETOOLONG);
+        }
+        let t = self.tree.write().unwrap();
+        let n = t.get(id).filter(|n| n.parent != NONE).ok_or(libc::ENOENT)?;
+        if n.is_dir() {
+            return Err(libc::EPERM);
+        }
+        if !t.is_dir(dir) {
+            return Err(libc::ENOENT);
+        }
+        if t.lookup(dir, name).is_some() {
+            return Err(libc::EEXIST);
+        }
+        let e = t.list.create(Node { mode: LINK, parent: dir, first: id, ..Default::default() }, name);
+        t.change(dir, |n| n.mtime = now());
+        self.log(&t, &[e, dir]);
+        Ok(())
+    }
+    /// Takes a name out of the tree, and with the last name also the file. Returns the file, and a large
+    /// one's blocks to forget when nobody has it open.
+    fn drop_name(&self, t: &Tree, entry: u32) -> (u32, Option<(u32, Vec<Run>)>) {
+        let id = t.file(entry);
+        if id != entry {
+            t.kill(entry);
+            self.log(t, &[entry]);
+            return (id, None);
+        }
+        // The file keeps its number, because programs know it by that. So it takes the place of another name.
+        if let Some(&other) = t.list.links(id).first() && let Some((n, name)) = t.row(other) {
+            t.kill(other);
+            t.put_in(id, n.parent, &name);
+            self.log(t, &[other, id]);
+            let mut w = self.walks.lock().unwrap();
+            if w.0 > 0 {
+                w.1.insert(other, id);
+            }
+            return (id, None);
+        }
         t.detach(id);
         let open = self.opens.lock().unwrap().contains_key(&id);
         let was = if open { None } else { t.kill(id) };
         self.log(t, &[id]);
-        was
+        (id, was)
+    }
+    /// The entries of a folder, for reading it part by part. walked() must follow.
+    pub fn walk(&self, dir: u32) -> Res<Vec<u32>> {
+        let t = self.tree.read().unwrap();
+        if !t.is_dir(dir) {
+            return Err(libc::ENOENT);
+        }
+        self.walks.lock().unwrap().0 += 1;
+        Ok(t.list.kids(dir))
+    }
+    pub fn walked(&self) {
+        let mut w = self.walks.lock().unwrap();
+        w.0 -= 1;
+        if w.0 == 0 {
+            w.1 = HashMap::new();
+        }
+    }
+    /// Entry k of a folder that is being read: the file, its data and its name. None when it is gone.
+    pub fn step(&self, t: &Tree, dir: u32, kids: &[u32], k: usize) -> Option<(u32, Node, Vec<u8>)> {
+        let mut e = kids[k];
+        let mut row = t.row(e);
+        if row.is_none() && let Some(&id) = self.walks.lock().unwrap().1.get(&e) {
+            // The file has this name itself now. It may still have a turn of its own.
+            if kids[k + 1..].contains(&id) {
+                return None;
+            }
+            e = id;
+            row = t.row(id);
+        }
+        let (n, name) = row.filter(|x| x.0.parent == dir)?;
+        if n.is_link() { t.get(n.first).map(|f| (n.first, f, name)) } else { Some((e, n, name)) }
     }
     fn after_drop(&self, id: u32, was: Option<(u32, Vec<Run>)>) {
         if let Some((first, runs)) = was {
@@ -781,10 +853,10 @@ impl Drive {
                 (false, true) => return Err(libc::ENOTDIR),
                 _ => {}
             }
-            let runs = self.drop_node(&t, id);
+            let gone = self.drop_name(&t, id);
             t.change(dir, |n| n.mtime = now());
             self.log(&t, &[dir]);
-            (id, runs)
+            gone
         };
         self.after_drop(id, runs);
         Ok(())
@@ -795,7 +867,10 @@ impl Drive {
         }
         // What is still in memory goes to the disk first: programs save by writing a new file and renaming it over the old one.
         for (d, n) in [(dir, name), (to, new)] {
-            let id = self.tree.read().unwrap().lookup(d, n);
+            let id = {
+                let t = self.tree.read().unwrap();
+                t.lookup(d, n).map(|e| t.file(e))
+            };
             if let Some(id) = id {
                 self.settle(id)?;
             }
@@ -805,8 +880,8 @@ impl Drive {
             let t = self.tree.write().unwrap();
             let id = t.lookup(dir, name).ok_or(libc::ENOENT)?;
             let old = t.lookup(to, new);
-            if old == Some(id) {
-                return Ok(());
+            if old.is_some_and(|old| t.file(old) == t.file(id)) {
+                return Ok(()); // two names of one file both stay, as the standard has it
             }
             if swap {
                 let old = old.ok_or(libc::ENOENT)?;
@@ -824,7 +899,7 @@ impl Drive {
                         (true, true) if t.list.has_kids(old) => return Err(libc::ENOTEMPTY),
                         _ => {}
                     }
-                    gone = Some((old, self.drop_node(&t, old)));
+                    gone = Some(self.drop_name(&t, old));
                 }
                 t.put_in(id, to, new);
             }
@@ -1192,10 +1267,11 @@ impl Drive {
             if m.nodes.is_empty() && m.blocks.is_empty() {
                 return Ok(false);
             }
-            let unsent = |id: &u32| bufs.contains_key(id) || t.get(*id).is_some_and(|n| {
+            // A further name waits for its file.
+            let unsent = |id: &u32| Some(t.file(*id)).is_some_and(|id| bufs.contains_key(&id) || t.get(id).is_some_and(|n| {
                 let dirty = |b: u32| self.cache.at(b).dirty.load(Acquire) != CLEAN;
                 n.is_packed() && dirty(n.first) || n.is_large() && t.list.runs(n.first).iter().any(|r| (r.b0..r.b0 + r.count).any(dirty))
-            });
+            }));
             // Files that are not fully sent wait for the next round, and with them the rest: a file
             // that replaces another must not lose the race against the deletion of the old one.
             let since = self.cache.seconds() - self.last_commit.load(Relaxed).min(self.cache.seconds());

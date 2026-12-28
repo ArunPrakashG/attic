@@ -22,7 +22,7 @@ for r in $(seq $ROUNDS); do
   t $r $STEPS
   case $((r % 4)) in
     1) echo "- clean restart"; down; up cache ;;
-    2) echo "- killed"; sleep .5; sudo pkill -9 -f "^$BIN mount $URL"; sudo umount -l $W/mnt; sleep .5; up cache ;;
+    2) echo "- killed"; sleep .5; sudo pkill -9 -f "^$BIN mount $URL"; sudo umount -l $W/mnt; for i in $(seq 300); do tmux has-session -t "=attic-check" 2>/dev/null || break; sleep .1; done; up cache ;;
     3) echo "- stopped by a signal while a file is open, as at shutdown"; exec 9>>$W/mnt/held; echo "round $r" >&9; echo "round $r" >>$W/plain/held
        sudo pkill -TERM -f "^$BIN mount $URL"; for i in $(seq 300); do tmux has-session -t "=attic-check" 2>/dev/null || break; sleep .1; done
        tmux has-session -t "=attic-check" 2>/dev/null && { echo "did not stop on the signal"; end 1; }; exec 9>&-; sudo umount -l $W/mnt; up cache ;;
