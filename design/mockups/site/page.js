@@ -1,44 +1,37 @@
-// Bars, sliders and the cost chart.
-const $ = (id) => document.getElementById(id), still = matchMedia('(prefers-reduced-motion:reduce)').matches;
-const css = getComputedStyle(document.documentElement), C = { deep: '#0b3c43', amber: '#ffb81f', ink: '#0a2529', line: '#c9d6d5', disk: '#9db0b1' };
-const canvas = (el) => { const r = Math.min(devicePixelRatio || 1, 2), w = el.clientWidth, h = el.clientHeight; el.width = w * r; el.height = h * r; const g = el.getContext('2d'); g.scale(r, r); return [g, w, h]; };
+// Theme, the race at real speed, sliders and the cost chart.
+const $ = (s) => document.querySelector(s), still = matchMedia('(prefers-reduced-motion:reduce)').matches, clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v)), mix = (a, b, t) => a + (b - a) * t, ease = (t) => (t = clamp(t), t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+const root = document.documentElement, css = (n) => getComputedStyle(root).getPropertyValue('--' + n).trim(), onTheme = [];
+const setTheme = (d) => { root.dataset.theme = d ? 'dark' : 'light'; $('#theme').textContent = d ? 'Light theme' : 'Dark theme'; onTheme.forEach((f) => f()); };
+setTheme(matchMedia('(prefers-color-scheme:dark)').matches); $('#theme').onclick = () => setTheme(root.dataset.theme !== 'dark');
+const fit = (c) => { const d = Math.min(devicePixelRatio || 1, 2), w = c.clientWidth, h = c.clientHeight; if (c.width !== Math.round(w * d) || c.height !== Math.round(h * d)) { c.width = Math.round(w * d); c.height = Math.round(h * d); } const g = c.getContext('2d'); g.setTransform(d, 0, 0, d, 0, 0); return [g, w, h]; };
+const seen = (el, f, th = .35) => new IntersectionObserver((e) => f(e[e.length - 1].isIntersecting), { threshold: th }).observe(el);
 
-// Measured seconds: uncached, cached, hard disk
-const bar = (who, s, max, c) => `<div class="bar"><span>${who}</span><u style="--w:${(s / max).toFixed(4)};--c:${c}">${s} s</u></div>`;
-$('bigbars').innerHTML = bar('Attic, uncached', 26.5, 26.5, C.deep) + bar('Hard disk', 4.1, 26.5, C.disk) + bar('Attic, cached', 0.4, 26.5, C.amber);
-$('jobs').innerHTML = [['10,000 small files, many at once', 1.8, 0.5, 8], ['1,000 small files, one by one', 1.5, 1, 1.4], ['Ten jumps inside a 512 MB file', 1, 0.02, 0.14], ['Listing every folder of 10,000 files', 0.23, 0.26, 0.11]]
-  .map(([job, a, b, d]) => { const m = Math.max(a, b, d); return `<div><strong>${job}</strong>${[['Attic, uncached', a, C.deep], ['Attic, cached', b, C.amber], ['Hard disk', d, C.disk]].map(([n, s, c]) => bar('', s, m, c).replace('<span></span>', '').replace('<u ', '<u aria-label="' + n + ', ' + s + ' seconds" ')).join('')}</div>`; }).join('');
-$('rivals').innerHTML = [['Attic', 1.5], ['ZeroFS', 2.5], ['JuiceFS', 95], ['geesefs', 98], ['rclone', 106]].map(([n, s], i) => bar(n, s, 106, i ? C.disk : C.deep)).join('');
+const runs = [...document.querySelectorAll('#race [data-s]')].map((d) => ({ s: +d.dataset.s, bar: d.querySelector('i'), out: d.querySelector('output') })); let raceId = 0;
+const raceAt = (t) => runs.forEach((r) => { const v = Math.min(t, r.s); r.bar.style.width = v / r.s * 100 + '%'; r.out.textContent = v.toFixed(1) + ' s'; });
+const race = () => { const id = ++raceId, a = performance.now(); const f = (n) => { if (id !== raceId) return; const t = (n - a) / 1000; raceAt(Math.max(0, t)); if (t < 26.6) requestAnimationFrame(f); }; requestAnimationFrame(f); };
+let raced = false; seen($('#race'), (v) => { if (v && !raced) { raced = true; still ? raceAt(99) : race(); } }, .6); $('#again').onclick = race;
 
-// How much of the SSD Attic may use
-const SIZES = [5, 10, 20, 50, 100, 200, 500], track = (el) => el.style.setProperty('--at', 100 * (el.value - el.min) / (el.max - el.min) + '%');
-function cache() {
-  const gb = SIZES[+$('size').value], n = gb * 2; track($('size')); $('sizeOut').textContent = gb + ' GB'; $('size').setAttribute('aria-valuetext', gb + ' GB');
-  $('fits').textContent = 'Room for about ' + n.toLocaleString('en') + ' files of 512 MB that open in 0.4 seconds, not 26.5.';
-  const [g, w, h] = canvas($('stack')); let s = 22; while (Math.floor(w / s) * Math.floor(h / s) < 1000) s -= .5; const cols = Math.floor(w / s);
-  for (let i = 0; i < 1000; i++) { const x = (i % cols) * s, y = Math.floor(i / cols) * s; g.fillStyle = i < n ? C.amber : '#d5e0df'; g.fillRect(x, y, s - 2, s - 2); }
-}
-$('size').oninput = cache;
-
-// Cost
-const amount = (v) => { const g = 10 * Math.pow(400, v / 100); return g < 100 ? Math.round(g / 5) * 5 : g < 1000 ? Math.round(g / 10) * 10 : Math.round(g / 100) * 100; };
-function cost() {
-  const gb = amount(+$('gb').value), usd = Math.round(Math.max(0, gb - 10) * 1.85) / 100, drive = +$('drive').value || 0, m = usd ? drive / usd : Infinity;
-  track($('gb')); $('gbOut').textContent = gb >= 1000 ? (gb / 1000).toFixed(1).replace('.0', '') + ' TB' : gb + ' GB'; $('gb').setAttribute('aria-valuetext', $('gbOut').textContent);
-  $('usd').textContent = usd ? '$' + usd.toFixed(2) : 'Free'; $('price').lastElementChild.textContent = usd ? 'a month' : 'at this size';
-  const time = m >= 24 ? (m / 12).toFixed(m > 120 ? 0 : 1).replace('.0', '') + ' years' : Math.max(1, Math.round(m)) + (Math.round(m) <= 1 ? ' month' : ' months');
-  $('verdict').textContent = !drive ? '' : m === Infinity ? 'This much is free.' : m < 12 ? 'You’d have paid for the drive after ' + time + '. For this much, buy the drive.' : 'It takes ' + time + ' to spend what the drive costs today.';
-  const el = $('chart'), W = el.clientWidth, H = el.clientHeight, L = 52, R = 14, T = 34, B = 34, top = Math.max(drive * 1.35, Math.min(usd * 36, drive * 2.2)) || 100;
-  const x = (k) => L + (W - L - R) * k / 36, y = (v) => H - B - (H - T - B) * v / top, step = [10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000].find((s) => top / s <= 5) || 10000;
-  let s = ''; for (let v = 0; v <= top; v += step) s += `<path d="M${L} ${y(v)}H${W - R}" stroke="${C.line}"/><text x="${L - 10}" y="${y(v) + 5}" text-anchor="end" fill="#3f5a5d">$${v}</text>`;
-  for (const [k, n] of [[0, 'Today'], [12, '1 year'], [24, '2 years'], [36, '3 years']]) s += `<text x="${x(k)}" y="${H - 8}" text-anchor="${k === 36 ? 'end' : k ? 'middle' : 'start'}" fill="#3f5a5d">${n}</text>`;
-  const end = usd ? Math.min(36, top / usd) : 36, ly = y(usd * end);
-  s += `<path d="M${x(0)} ${y(0)}L${x(end)} ${ly}V${y(0)}Z" fill="${C.amber}" opacity=".28"/><path d="M${x(0)} ${y(0)}L${x(end)} ${ly}" stroke="${C.ink}" stroke-width="3" fill="none"/>`;
-  if (drive) s += `<path d="M${L} ${y(drive)}H${W - R}" stroke="${C.ink}" stroke-width="2" stroke-dasharray="3 6"/><text x="${L + 4}" y="${y(drive) - 10}" fill="${C.ink}" font-weight="600">New drive, $${drive}</text>`;
-  if (m < 36) s += `<circle cx="${x(m)}" cy="${y(drive)}" r="6" fill="${C.amber}" stroke="${C.ink}" stroke-width="2.5"/>`;
-  if (usd) s += `<text x="${x(end * .55) - 12}" y="${y(usd * end * .55) - 10}" text-anchor="end" fill="${C.ink}" font-weight="600">Attic, $${Math.round(usd * 36).toLocaleString('en')} in 3 years</text>`;
-  el.innerHTML = s;
-}
-$('gb').oninput = $('drive').oninput = cost;
-
-const all = () => { cache(); cost(); }; let wide = innerWidth; all(); addEventListener('resize', () => { if (innerWidth !== wide) { wide = innerWidth; all(); } });
+const sizes = [5, 10, 20, 50, 100, 200, 500], size = $('#size'), gb = $('#gb'), drive = $('#drive'), money = (v) => '$' + v.toFixed(v < 100 ? 2 : 0);
+const cache = () => { const v = sizes[size.value]; size.style.setProperty('--p', size.value / 6 * 100 + '%'); $('#sizeo').textContent = v + ' GB'; $('#fits').textContent = 'Room for about ' + (v * 2).toLocaleString('en') + ' files of 512 MB. Each reads in 0.4 seconds, not 26.5.'; }; size.oninput = cache; cache();
+// Side by side with other tools. A job: button, sentence, unit, note, rows of [tool, value, own text].
+const JOBS = [
+  ['Many small files', 'Read 1,000 small files, one after another', 's', 'Attic and ZeroFS keep small files packed together. The others ask for each file separately.', [['Attic', 1.5], ['ZeroFS', 2.5], ['JuiceFS', 95], ['geesefs', 98], ['rclone', 106]]],
+  ['Jump in a video', 'Ten jumps to different places in a 512 MB file', 's', 'Each jump needs only a small part of the file.', [['Attic', .99], ['ZeroFS', 2.2], ['JuiceFS', 3.1], ['geesefs', 2.9], ['rclone', 15]]],
+  ['One large file', 'Read a whole 512 MB file', 's', 'All five are held back by the internet line here, so there’s little between them.', [['Attic', 26.5], ['ZeroFS', 29.1], ['JuiceFS', 27.6], ['geesefs', 27.5], ['rclone', 30.9]]],
+  ['List folders', 'List every folder of a drive with 10,000 files', 's', 'Attic keeps the whole list on your PC. The test stopped geesefs after 300 seconds.', [['Attic', .23], ['ZeroFS', 1.07], ['JuiceFS', 1.02], ['geesefs', 300, 'over 300 s'], ['rclone', 142]]],
+  ['Unpack an archive', 'Unpack 10,000 files onto the drive', 's', 'JuiceFS was set to upload later here. With its default setting it took over 300 seconds. rclone wasn’t part of this test.', [['SSD itself', .88], ['Attic', 1.6], ['geesefs', 4], ['ZeroFS', 9.4], ['JuiceFS', 13.1]]],
+  ['Build a program', 'Compile a small Rust project on the drive', 's', 'ZeroFS took 39.4 seconds in one round and 13.8 in the other. geesefs can’t run programs. A build much larger than the cache is slower, see the roadmap.', [['SSD itself', 12.9], ['Attic', 13.2], ['JuiceFS', 15.8], ['ZeroFS', 26.6, '13.8 to 39.4 s']]],
+  ['Memory', 'Memory in use after reading a 512 MB file', 'MB', 'ZeroFS and geesefs keep file contents in memory. Attic leaves that to the system.', [['Attic', 7], ['rclone', 113], ['JuiceFS', 180], ['ZeroFS', 498], ['geesefs', 528]]]];
+const job = (k) => { const [, t, u, n, rows] = JOBS[k], top = Math.max(...rows.map((r) => r[1])); [...$('#jobs').children].forEach((b, i) => b.setAttribute('aria-pressed', i === k)); $('#jobt').textContent = t + (u === 's' ? ', in seconds' : ''); $('#jobn').textContent = n;
+  $('#rivals').innerHTML = rows.map(([a, v, x]) => `<div class="${a === 'Attic' ? 'me' : ''}"><span>${a}</span><span><i style="width:0"></i>${x || v + ' ' + u}</span></div>`).join(''); const bars = [...document.querySelectorAll('#rivals i')], go = () => bars.forEach((b, i) => { b.style.width = `calc((100% - 118px) * ${rows[i][1] / top})`; }); still ? go() : requestAnimationFrame(() => requestAnimationFrame(go)); };
+JOBS.forEach(([n], i) => { const b = document.createElement('button'); b.type = 'button'; b.textContent = n; b.onclick = () => job(i); $('#jobs').append(b); }); job(0);
+const cost = () => {
+  const g = Math.round(20 * Math.pow(100, gb.value / 100) / 10) * 10, usd = Math.max(0, g - 10) * .0185, d = clamp(+drive.value || 1, 1, 9999), m = d / usd, y = m / 12;
+  gb.style.setProperty('--p', gb.value + '%'); $('#gbo').textContent = g >= 1000 ? (g / 1000).toFixed(1).replace('.0', '') + ' TB' : g + ' GB'; $('#usd').textContent = money(usd);
+  $('#verdict').textContent = 'After ' + (y >= 1.05 ? y.toFixed(1) + ' years' : Math.max(1, Math.round(m)) + ' months') + ' you’ve paid as much as the drive costs today.';
+  const top = Math.max(d, usd * 36) * 1.18, X = (v) => 56 + v / 36 * 520, Y = (v) => 280 - v / top * 250, ln = css('line'), mu = css('mute'), ink = css('ink'), c = css('cl'); let s = '';
+  [0, 12, 24, 36].forEach((v) => { s += `<line x1="${X(v)}" x2="${X(v)}" y1="30" y2="280" stroke="${ln}"/><text x="${X(v)}" y="306" fill="${mu}" text-anchor="${v === 36 ? 'end' : v ? 'middle' : 'start'}">${v ? v / 12 + (v === 12 ? ' year' : ' years') : 'Today'}</text>`; });
+  const low = usd * 18 > d * .8 && usd * 18 < d * 1.25;
+  s += `<path d="M${X(0)} 280L${X(36)} ${Y(usd * 36)}V280z" fill="${c}" opacity=".12"/><path d="M${X(0)} 280L${X(36)} ${Y(usd * 36)}" stroke="${c}" stroke-width="3" fill="none"/><path d="M${X(0)} ${Y(d)}H${X(36)}" stroke="${ink}" stroke-width="2" stroke-dasharray="2 6" stroke-linecap="round"/><text x="${X(0) + 6}" y="${Y(d) - 10}" fill="${ink}">New drive, $${d}</text><text x="${X(36) - 6}" y="${Math.min(270, Y(usd * 36) + (usd * 36 > d ? -12 : 26))}" text-anchor="end" fill="${c}">Attic, $${Math.round(usd * 36).toLocaleString('en')} in 3 years</text>`;
+  if (m < 36) s += `<circle cx="${X(m)}" cy="${Y(d)}" r="7" fill="${css('band')}" stroke="${ink}" stroke-width="2.500"/>`; $('#chart').innerHTML = s; };
+gb.oninput = drive.oninput = cost; cost(); onTheme.push(cost);
