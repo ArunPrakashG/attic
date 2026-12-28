@@ -280,6 +280,11 @@ impl Cache {
     pub fn held(&self) -> u32 {
         self.count.load(Relaxed) + self.loose.load(Relaxed) / PIECES
     }
+    /// Makes a block count as just used.
+    pub fn used(&self, b: u32) -> bool {
+        self.t[b].stamp.store(self.clock.load(Relaxed), Relaxed);
+        true
+    }
     fn landing(&self, b: u32) -> MutexGuard<'_, ()> {
         self.land[b as usize % self.land.len()].lock().unwrap()
     }

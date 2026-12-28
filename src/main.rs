@@ -110,7 +110,8 @@ impl Attic {
                 let all = {
                     let _g = c.guard.read().unwrap();
                     let t = self.d.tree.read().unwrap();
-                    (0..n.size.div_ceil(BLOCK) as u32).all(|k| t.block(n, k).is_some_and(|b| c.present(b)))
+                    // The drive does not see the reads that follow, so this counts as the use of the whole file.
+                    (0..n.size.div_ceil(BLOCK) as u32).all(|k| t.block(n, k).is_some_and(|b| c.present(b) && c.used(b)))
                 };
                 if all && let Ok(f) = c.file(n.first) && f.set_len(n.size).is_ok() && c.show(n.first, &f).is_ok() {
                     o.backing = reply.open_backing(&*f).map_err(|x| eprintln!("direct reads are off: {x}")).ok().map(Arc::new);
