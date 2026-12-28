@@ -53,15 +53,20 @@ Cached: a new mount that keeps its cache on the SSD, memory cleared before each 
 
 ## A real project: a large game in Rust, seconds
 
-Done by the session that works on that game, in its normal way, with the 5 GB cache and about 13 GB of build files. "Before" is Attic at 2d55c85, "now" has hard links (faa01ec). The hard disk was measured earlier the same day, with the same commit and commands.
+Done by the session that works on that game, in its normal way, with the 5 GB cache and about 13 GB of build files. "Before" is Attic at 2d55c85, "now" has hard links (faa01ec), and for the last two rows also the full share of written pages in memory (`allow_dirty`). The hard disk was measured earlier the same day, with the same commit and commands.
 
 | Job | Drive before | Drive now | Hard disk |
 |---|---|---|---|
 | Check with nothing to build | 73.2 | 0.2, 0.3 | 1.6 |
 | Everything already built, all tests | 237, 232 | 133.9, 127.8 | 135, 128 |
-| Cold build and tests | 454 | not yet | 388, with an emulator beside it |
+| Cold build and tests, before the change below | 454, 410 | not measured again | 388 with an emulator beside it, 328 |
+| Compiling from nothing, no tests run | 222 | 138, 95 | 129, 138, 160 |
 
 The first check after the change took 5.4 s, because it replaced the copies of 32 programs with links.
+
+Why compiling was slow: Linux lets a FUSE drive have only 1% of the usual amount of written data in memory. The linker writes through mapped memory and comes back to the same pages, so half finished pages were sent to the drive again and again, 4 KB at a time: about a million requests every 20 s. Attic now gives itself the share that any disk has. The compile runs were done in turns with the hard disk, at 4 jobs, with the disk cache of the PC emptied before each. Other work on the PC was heavier during the last two hard disk runs, so read the last row as "about equal", not as faster. The 222 s run and the 129 s run were traced. A drive that hangs while it owes 160 MB did not hold up writes to another disk (600 MB in 6 to 17 s, against 5 to 13 s with nothing stuck).
+
+Still open: a build bigger than the cache pushes everything else out of it, and deleting that build then leaves the cache nearly empty.
 
 ## How to read this
 

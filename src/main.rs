@@ -414,6 +414,31 @@ impl log::Log for Stderr {
     fn flush(&self) {}
 }
 
+/// Linux lets a drive like this one have only a hundredth of the usual amount of written data in memory. A program
+/// that writes through mapped memory, such as a linker, then has the same half finished pages sent again and again.
+/// This gives the drive as much as any disk has. Only root may do so; without it the drive is just slower at this.
+fn allow_dirty(dir: std::path::PathBuf) {
+    std::thread::spawn(move || for _ in 0..200 {
+        std::thread::sleep(Duration::from_millis(50));
+        // Looking at the folder itself could wait for the drive, so its number comes from the table of mounts.
+        let Ok(all) = std::fs::read_to_string("/proc/self/mountinfo") else { return };
+        let want = dir.to_string_lossy().replace('\\', "\\134").replace(' ', "\\040").replace('\t', "\\011").replace('\n', "\\012");
+        let ours = all.lines().rev().find(|l| l.contains(" - fuse.attic ") && l.split(' ').nth(4) == Some(&want));
+        let Some(dev) = ours.and_then(|l| l.split(' ').nth(2)) else { continue };
+        for (what, to) in [("strict_limit", "0"), ("max_ratio", "100")] {
+            if let Err(x) = std::fs::write(format!("/sys/class/bdi/{dev}/{what}"), to) {
+                eprintln!("programs that write through mapped memory will be slower, {what}: {x}");
+            }
+        }
+        return;
+    });
+}
+/// Has the kernel hand over what programs wrote through mapped memory. Works only while the drive is running.
+fn write_back(dir: &Path) -> io::Result<()> {
+    let f = std::fs::File::open(dir)?;
+    if unsafe { libc::syncfs(std::os::fd::AsRawFd::as_raw_fd(&f)) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
 /// Asks a running drive something through the socket in its cache folder.
 fn ask(cache: &str, what: &str) -> io::Result<()> {
     let mut s = std::os::unix::net::UnixStream::connect(Path::new(cache).join("ctl")).map_err(|_| io::Error::other("no drive is running with this cache folder"))?;
@@ -455,6 +480,9 @@ fn main() -> io::Result<()> {
     unsafe {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 2 << 20);
         libc::mallopt(libc::M_ARENA_MAX, 2);
+        // When memory is short, this program must not wait for data that only it can write. The threads started
+        // from here on have it too. It needs root, and is not worth a word without.
+        libc::prctl(57 /* PR_SET_IO_FLUSHER */, 1, 0, 0, 0);
     }
     let _ = log::set_logger(&Stderr).map(|_| log::set_max_level(log::LevelFilter::Warn));
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -505,10 +533,16 @@ fn main() -> io::Result<()> {
             std::thread::spawn(move || k.keep());
             // At shutdown the drive may still be in use, so that it cannot be unmounted first.
             let last = d.clone();
+            let at = std::fs::canonicalize(dir)?;
+            allow_dirty(at.clone());
             rt.spawn(async move {
                 use tokio::signal::unix::{SignalKind, signal};
                 let (Ok(mut a), Ok(mut b)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else { return };
                 tokio::select! { _ = a.recv() => {}, _ = b.recv() => {} }
+                let back = tokio::task::spawn_blocking(move || write_back(&at));
+                if !matches!(tokio::time::timeout(Duration::from_secs(20), back).await, Ok(Ok(Ok(())))) {
+                    eprintln!("could not get everything that programs still had in memory");
+                }
                 let r = tokio::task::spawn_blocking(move || last.stop()).await;
                 eprintln!("stopped by a signal: {r:?}");
                 std::process::exit(!matches!(r, Ok(Ok(()))) as i32)

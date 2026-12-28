@@ -42,6 +42,8 @@ Run them with a `lockcheck` build too (`ATTIC_BIN=<path>`), after every change t
 - `bench/check.sh`: thousands of random file operations compared with a plain folder, through restarts, kills and an empty cache. `SMALL=1` makes every limit tiny, so that cleaning up and reloading happen all the time. `R2=<bucket url>` uses a real bucket.
 - `bench/clean.sh`: deleted content leaves the bucket, with kills at random moments.
 - `bench/readers.sh`: files that grow while others read them.
+- `bench/links.sh <folder on a drive>`: hard links as real programs use them.
+- `bench/mapped.sh`: programs that write through mapped memory, with a stop right after.
 - `bench/daily.sh`: git, SQLite, cargo, a dropped line, a power cut.
 - `bench/gaps.sh`: indexers, the journal's size, a full cache, a full disk.
 - `bench/many.sh`: memory and speed with a million files.
