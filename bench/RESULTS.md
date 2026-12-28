@@ -51,6 +51,18 @@ Cached: a new mount that keeps its cache on the SSD, memory cleared before each 
 | cargo build, s | 13.1, 13.2 | 39.4, 13.8 | 16.4, 15.1 | 69 | cannot run programs | 12.9 |
 | geesefs: copy 6,400 files in, s | 0.96, 0.74 | 11.8, 5.1 | 7.3, 6.9 | over 300 | 1.6, 1.6 | 0.44 |
 
+## A real project: a large game in Rust, seconds
+
+Done by the session that works on that game, in its normal way, with the 5 GB cache and about 13 GB of build files. "Before" is Attic at 2d55c85, "now" has hard links (faa01ec). The hard disk was measured earlier the same day, with the same commit and commands.
+
+| Job | Drive before | Drive now | Hard disk |
+|---|---|---|---|
+| Check with nothing to build | 73.2 | 0.2, 0.3 | 1.6 |
+| Everything already built, all tests | 237, 232 | 133.9, 127.8 | 135, 128 |
+| Cold build and tests | 454 | not yet | 388, with an emulator beside it |
+
+The first check after the change took 5.4 s, because it replaced the copies of 32 programs with links.
+
 ## How to read this
 
 - "Saved" is not the same promise. Attic's close and fsync mean safe on this PC. JuiceFS by default, and ZeroFS on fsync, wait for the bucket. That explains most of the large gaps in the write tests; "until the bucket has it" is the fair one.
