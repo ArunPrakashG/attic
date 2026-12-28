@@ -157,7 +157,7 @@ impl Store {
         }
         let size = (body.len() as u64 >> 20) + 1;
         let usual = self.usual_up.load(Relaxed);
-        let late = Duration::from_micros((usual * 3 * size).clamp(2_000_000, 60_000_000));
+        let late = Duration::from_micros((usual * 4 * size).clamp(4_000_000, 60_000_000));
         let once = async || {
             let t = std::time::Instant::now();
             (self.put_tries(key, body.clone(), false).await, t.elapsed().as_micros() as u64 / size)
@@ -166,8 +166,7 @@ impl Store {
         loop {
             tokio::select! {
                 Some((r, took)) = going.next() => if r.is_ok() {
-                    // Learns quickly that the line is fast, and slowly that it is slow.
-                    self.usual_up.store(if took < usual { (usual + took) / 2 } else { (usual * 7 + took.min(usual * 4)) / 8 }, Relaxed);
+                    self.usual_up.store((usual * 7 + took.min(usual * 4)) / 8, Relaxed);
                     return r;
                 } else if going.is_empty() {
                     return r;
