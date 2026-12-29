@@ -38,8 +38,8 @@ c = sqlite3.connect(sys.argv[1]); r = random.Random(4)
 for _ in range(100): c.execute('update t set k = k || 1 where id = ?', (r.randrange(1, 300000),)); c.commit()" $D/app.db; }
 reading() {
   t "Open a folder of photos (23 previews on the screen)" thumbs
-  t "Look at 30 photos, 3 MB each" look
-  t "Start a 1 GB film" ffmpeg -v error -i $D/film.mp4 -frames:v 1 -f null -
+  t "Look at 30 photos, 4 MB each" look
+  t "Start a 1.2 GB film" ffmpeg -v error -i $D/film.mp4 -frames:v 1 -f null -
   t "Jump to 8 places in the film" jump
   t "git status in a web project" git -C $D/web status --short
   t "Search its 12,000 files for a word" rg -uuu -l -i "content collection" $D/web --no-messages
@@ -49,7 +49,7 @@ reading() {
 if [ -z "$READ_ONLY" ]; then
 phase=write; sudo rm -rf $C; [ $WHO = disk ] && rm -rf $D/{photos,copy,work,work-old,web,film.mp4,cut.mp4,app.db}; up
 warm $S/photos; t "Import 600 photos" cp -r $S/photos $D/; sent "Import 600 photos"
-stage film.mp4; t "Save a 1 GB film" cp $SRC/film.mp4 $D/; sent "Save a 1 GB film"
+stage film.mp4; t "Save a 1.2 GB film" cp $SRC/film.mp4 $D/; sent "Save a 1.2 GB film"
 stage work.zip; t "Unzip 10,000 small files and 50 photos" unzip -q $SRC/work.zip -d $D/work; sent "Unzip"
 warm $S/web.git; t "git clone the web project" git clone -q $S/web.git $D/web
 warm $S/npm; t "npm install, packages already downloaded" npm ci --prefix $D/web --cache $S/npm --offline --no-audit --no-fund

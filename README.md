@@ -1,26 +1,99 @@
-# Attic
+<p align="center"><img src="design/readme/mark.svg" width="72" height="72" alt=""></p>
+<h1 align="center">Attic</h1>
+<p align="center"><b>Add storage to your PC without buying a drive</b></p>
+<p align="center"><a href="https://attic.arunprakashg.com">Website</a> &nbsp; <a href="#use-it">Use it</a> &nbsp; <a href="#how-fast-it-is">Speed</a> &nbsp; <a href="#how-it-works">How it works</a> &nbsp; <a href="#know-this-before-you-rely-on-it">Limits</a></p>
 
-A drive for this PC whose contents live in an S3 bucket (Cloudflare R2, AWS S3 and similar). Every file is listed at once, its content comes when something reads it, and what was used recently stays on this PC. It extends the storage of the PC. It is not a backup: a file deleted here is deleted.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="design/readme/hero-dark.webp">
+  <img src="design/readme/hero-light.webp" alt="Attic open in a file manager. A 4.2 GB video from it plays after 74 MB have been downloaded.">
+</picture>
 
-## Use
+Attic looks like a folder. The files live in your own Cloudflare R2 or AWS S3 storage, and download only when you open them.
 
-    cargo build --release
-    ./install.sh <bucket url> <mount point> <cache MB> [key file]
-    sudo attic status ~/.cache/attic     # connection, what is not sent yet, how much is kept here
-    sudo attic sync ~/.cache/attic       # waits until everything is in the bucket
+- **Every file is listed.** Names, sizes and dates are always on your PC. Contents arrive when you open a file.
+- **Only the part you need.** Files are read in pieces of 128 KB, so a jump in a video downloads only that part.
+- **What you used stays close.** Recent files are kept on your SSD, up to a size you choose.
+- **An ordinary folder.** Git, compilers and SQLite work in it, and so do hard links.
+- **Works offline** with what is on your PC. Changes are sent when you're back.
 
-The key file has the key id on line 1 and the secret on line 2, and mode 600.
+> [!IMPORTANT]
+> Attic adds space. It isn't a backup: a file you delete here is gone from your storage too.
 
-- Changes are safe on this PC at once and go to the bucket a few seconds later. Without a line the drive works on with what is here, and sends the rest later.
-- `fsync` means safe on this PC, not in the bucket.
-- The cache takes at most the given size, and less when the disk is nearly full: a twentieth of the disk (256 MB to 10 GB) stays free for other programs.
-- File indexers and thumbnail programs can read only what is on this PC already, so they do not download the whole drive.
-- The list of files takes at most about 60 MB of memory, however many files there are. `list=<MB>` after the cache size of `attic mount` changes that; 16 is enough for a million files, a little slower.
-- Space of deleted and replaced files in the bucket is freed in the background, once the drive has been quiet for a while.
-- While the drive is off, its folder is locked, so that nothing lands on this PC unnoticed.
-- One PC at a time. No extended attributes.
+It runs on Linux and is in daily use on its maker's own PC. It isn't released yet.
+
+## Use it
+
+You need Rust, FUSE 3 and a bucket with an access key.
+
+```sh
+cargo build --release
+./install.sh <bucket url> <folder> <cache MB> [key file]
+```
+
+The key file has the key id on line 1 and the secret on line 2, and mode 600. After that the drive starts with your PC.
+
+```sh
+sudo attic status ~/.cache/attic   # connection, what is not sent yet, how much is kept here
+sudo attic sync ~/.cache/attic     # waits until everything is in the bucket
+```
+
+In the file manager Folio, the plugin in `folio/` shows the used space and the monthly cost in the sidebar, and says when something is still being sent.
+
+## How fast it is
+
+One PC with a 158 Mbps line, Cloudflare R2, and 5 GB of its SSD as the cache. Seconds, average of two turns:
+
+| Opening and using files | Not on the PC yet | On the PC | Hard disk |
+|---|---:|---:|---:|
+| Open a folder of photos (23 previews) | 6.5 | 0.2 | 1.4 |
+| Look at 30 photos, 4 MB each | 9.1 | 1.0 | 2.7 |
+| Start a 1.2 GB film | 2.0 | 0.6 | 0.5 |
+| Jump to 8 places in the film | 15.4 | 1.5 | 1.7 |
+| `git status` in a web project | 0.8 | 0.02 | 0.2 |
+| Search 12,000 files for a word | 4.4 | 0.5 | 60 |
+| 200 lookups in a 400 MB database | 29 | 0.1 | 1.8 |
+
+| Saving and working | Attic | Hard disk |
+|---|---:|---:|
+| Import 600 photos (2.5 GB) | 4.4 | 23.2 |
+| Save a 1.2 GB film | 1.3 | 8.6 |
+| Unzip 11,755 files | 3.8 | 3.5 |
+| Install a web project's packages | 2.6 | 3.4 |
+| Build the site for the first time | 3.2 | 5.3 |
+| 100 saved changes in a database | 1.1 | 8.8 |
+
+Saving is done when the file is on the PC. The upload follows in the background: the 2.5 GB of photos took about two minutes. Lookups in a large database that isn't on the PC are the weak spot, because each one is a trip to the storage.
+
+The same machine against other tools that turn cloud storage into a folder, nothing cached, in seconds:
+
+| Job | Attic | ZeroFS | JuiceFS | geesefs | rclone |
+|---|---:|---:|---:|---:|---:|
+| 1,000 small files, one by one | **1.5** | 2.5 | 95 | 98 | 106 |
+| 10,000 small files, 32 at once | **1.8** | 3.5 | 30 | 31 | 37 |
+| Ten jumps inside a 512 MB file | **0.99** | 2.2 | 3.1 | 2.9 | 15 |
+| A whole 512 MB file | 26.5 | 29.1 | 27.6 | 27.5 | 30.9 |
+
+Attic was tuned on this PC and this line, so the gap may be smaller elsewhere. A whole large file is always limited by the connection. All numbers, with how they were measured, are in [bench/RESULTS.md](bench/RESULTS.md).
+
+## Know this before you rely on it
+
+- **When a save is safe.** A file is on your SSD within about half a second of being closed, and at once when the program asks for it (`fsync`). It reaches your storage a few seconds later.
+- **One computer at a time.** Two computers must not use the same drive yet.
+- **No encryption of its own yet.** R2 and S3 encrypt what they keep, but they hold the key.
+- **Only Attic can read its storage.** Files are packed and compressed in the bucket.
+- **Previews in Folio download the photos on the screen.** Folio reads the whole photo for each one, then keeps the preview.
+- **No extended attributes**, which some programs use for tags.
+
+Next come one drive on two computers, encryption before upload, and the Mac version. The code goes public once encryption is in.
 
 ## How it works
+
+Your app talks to the drive through FUSE. The list of files is a small database on your PC and takes at most about 60 MB of memory, however many files there are. Small files are packed together into 1 MiB blocks, large ones are cut into them, and each block is compressed in pieces of 128 KiB that can be fetched alone. Every change goes into a journal on your PC first, and from there to the bucket.
+
+The cache takes at most the size you give it, and less when the disk is nearly full: a twentieth of the disk (256 MB to 10 GB) stays free. Search indexers see only what is on your PC already. Space of deleted files is freed in the bucket in the background. While the drive is off its folder is locked, so nothing lands on the PC unnoticed.
+
+<details>
+<summary><b>The code, file by file</b></summary>
 
 - `list.rs`: names, sizes and places are in an SQLite file on this PC, with a fixed amount of memory for the parts used last. A change goes into the list first and then into the journal; the list is committed when a new journal begins, so after a crash the journal repeats what the list does not have yet.
 - `tree.rs`, `drive.rs`: small files are packed together in 1 MiB blocks in the order of the folders, large files are cut into 1 MiB blocks. A block is compressed as pieces of 128 KiB, so that a few KB can be fetched without the rest.
@@ -29,28 +102,12 @@ The key file has the key id on line 1 and the secret on line 2, and mode 600.
 - `lock.rs`: the locks. Built with `--features lockcheck`, the program stops as soon as two threads take locks in an order that could ever make them wait for each other.
 - `store.rs`: S3 requests and signatures. `main.rs`: the FUSE layer and the commands.
 
-## In the file manager
+`list=<MB>` after the cache size of `attic mount` changes the memory for the list; 16 is enough for a million files, a little slower.
 
-`folio/` is a plugin for Folio, installed by `install.sh`: used space and cost in the sidebar, and a word beside the folder while it uploads or is offline. The price covers storage in R2, with the 10 free GB shared by all buckets of the account; their total comes from the `cf` command once an hour.
+</details>
 
-## Checks
+Checks and benchmarks are described in [bench/README.md](bench/README.md).
 
-They work in a disk image on the hard disk (`bench/place.sh`), to spare the SSD. Only for speed that counts, set `ATTIC_BENCH` to a folder on the SSD.
+---
 
-Run them with a `lockcheck` build too (`ATTIC_BIN=<path>`), after every change to code that takes locks.
-
-- `bench/check.sh`: thousands of random file operations compared with a plain folder, through restarts, kills and an empty cache. `SMALL=1` makes every limit tiny, so that cleaning up and reloading happen all the time. `R2=<bucket url>` uses a real bucket.
-- `bench/clean.sh`: deleted content leaves the bucket, with kills at random moments.
-- `bench/close.sh [ms]`: files closed shortly before a crash, on a disk where every write takes that long. `bench/slowcut.sh [ms]`: power cuts in the middle of a sync on such a disk.
-- `bench/readers.sh`: files that grow while others read them.
-- `bench/links.sh <folder on a drive>`: hard links as real programs use them.
-- `bench/mapped.sh`: programs that write through mapped memory, with a stop right after.
-- `bench/keep.sh [MB]`: what is left of the files used every day after a big job wrote its own files and deleted them.
-- `bench/upload.sh [MB]`: how fast changes leave when every upload takes a second and one in ten gets stuck. `VIA=<address>` sends `bench/check.sh` through such a line as well.
-- `bench/daily.sh`: git, SQLite, cargo, a dropped line, a power cut.
-- `bench/gaps.sh`: indexers, the journal's size, a full cache, a full disk.
-- `bench/many.sh`: memory and speed with a million files.
-- `bench/work.sh`: real commands (git, grep, python, a site build) on a big drive, each with an empty cache.
-- `bench/uses.sh attic|disk`: what people do with a drive: photos, films, a web project, a zip, a database.
-- `bench/race.sh`: the same jobs for Attic, JuiceFS, ZeroFS, geesefs and rclone.
-- `bench/theirs.sh`: the tests that those projects publish about themselves. The latest numbers are in `bench/RESULTS.md`.
+Made by [Arun Prakash](https://arunprakashg.com). Not connected with Cloudflare or Amazon.
