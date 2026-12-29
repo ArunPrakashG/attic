@@ -61,6 +61,7 @@ One PC with a 158 Mbps line, Cloudflare R2, and 5 GB of its SSD as the cache. Se
 | Install a web project's packages | 2.6 | 3.4 |
 | Build the site for the first time | 3.2 | 5.3 |
 | 100 saved changes in a database | 1.1 | 8.8 |
+| Copy 50 photos that are not on the PC | 18.6 | 4.9 |
 
 Saving is done when the file is on the PC. The upload follows in the background: the 2.5 GB of photos took about two minutes. Lookups in a large database that isn't on the PC are the weak spot, because each one is a trip to the storage.
 
