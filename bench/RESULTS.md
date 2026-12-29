@@ -1,3 +1,46 @@
+# What people do with a drive, 29 December 2026
+
+`bench/uses.sh`: 600 photos (2.5 GB, 4 MB each), a 1.2 GB film, a web project with 12,000 files, a zip with 11,755 files, a 400 MB database. Attic at 8ac46af with a 5 GB cache on the SSD, real R2. The hard disk and the SSD are the ones in this PC. Attic and the hard disk took turns, twice; the SSD had one turn. Sources came from memory. Another program was building during part of the first Attic turn; the hard disk was otherwise idle. Seconds, every value measured.
+
+| Saving and working | Attic | Hard disk | SSD |
+|---|---|---|---|
+| Import 600 photos | 5.9, 2.8 | 23.8, 22.6 | 1.2 |
+| Save the film | 1.3, 1.2 | 8.6, 8.6 | 0.6 |
+| Unzip 11,755 files | 3.9, 3.8 | 3.4, 3.6 | 2.4 |
+| git clone the project | 0.06, 0.05 | 0.02, 0.02 | 0.03 |
+| npm install, packages already here | 2.7, 2.6 | 3.9, 3.0 | 2.5 |
+| First build of the site | 3.4, 3.0 | 4.8, 5.9 | 2.9 |
+| Copy the database | 0.47, 0.46 | 2.0, 2.0 | 0.2 |
+| 100 saved changes in the database | 1.1, 1.1 | 7.8, 9.9 | 1.4 |
+| Cut a minute out of the film | 0.7, 0.5 | 2.3, 2.4 | 0.4 |
+| Copy a folder of 50 photos | 19.5, 17.6 | 5.1, 4.8 | 0.01 |
+| Delete a folder with 11,755 files | 0.42, 0.40 | 0.20, 0.20 | 0.33 |
+
+The time is until the command was done. After that Attic sends in the background: the photos took 128 and 131 s, the film 61 and 63 s, everything else under 15 s. The photos to copy were no longer in the cache, because the jobs before had filled it, so Attic had to download them. The SSD copies without reading, by sharing the content.
+
+| Opening and using | Attic, nothing here | Attic, first round | Attic, second round | Hard disk | SSD |
+|---|---|---|---|---|---|
+| A folder of photos, 23 previews on the screen | 6.4, 6.7 | 2.0, 1.9 | 0.20, 0.19 | 1.3 to 1.5 | 0.15 |
+| Look at 30 photos | 8.6, 9.7 | 13.4, 10.9 | 1.0, 1.1 | 2.5 to 3.0 | 1.0 |
+| Start the film | 1.7, 2.4 | 0.62, 0.46 | 0.59, 0.58 | 0.43 to 0.49 | 0.5 |
+| Jump to 8 places in the film | 16.4, 14.4 | 1.5, 1.5 | 1.5, 1.5 | 1.7 | 1.5 |
+| git status | 0.87, 0.80 | 0.02, 0.02 | 0.02, 0.02 | 0.17 to 0.24 | 0.02 |
+| Search 12,000 files for a word | 4.5, 4.4 | 0.34, 0.34 | 0.55, 0.36 | 60 to 61 | 0.2 |
+| Build the site | 2.3, 2.2 | 2.2, 2.2 | 2.3, 2.2 | 2.3 to 2.6 | 2.1 |
+| 200 lookups in the database | 30.2, 27.3 | 0.11, 0.10 | 0.11, 0.10 | 1.8 | 0.1 |
+
+"Nothing here" is an empty cache, as on a new PC. "First round" is the cache as the jobs above left it: many photos had made room. "Second round" is after that, so everything was there. All rounds start with empty memory. The jobs run in this order, so with nothing here the build finds the files that the search has fetched.
+
+Weak spots: lookups in a large database that is not here (one trip to the bucket each), jumps in a film that is not here (its complete pictures are 8 s apart, so a jump needs up to 20 MB), and photos that have left the cache.
+
+## Going through a folder
+
+Opening files one after the other made the drive wait for the bucket at each one. It now looks at how much was read of the last few and fetches the same of the next. Old and new in turns, nothing here: the first 64 KB of 600 photos 57 and 12 s, copying 50 photos 25 and 15 s, 30 photos 9.3 and 8.1 s. The previews of the file manager Folio do not start this: it reads whole photos, but only those on the screen. With the real program, 25 blocks of 1 MB were fetched for nothing before and none after.
+
+## Files closed shortly before a crash
+
+`bench/close.sh`, on a disk where every write takes 300 ms, kills Attic at a random moment. Before, one thread wrote the journal and also waited for the content to reach the disk, so files closed up to 9.1 s earlier could be lost. Now it is normally less than half a second. In one of about 30 crashes, one file closed 2.1 s earlier was lost, because the slow disk held up that single write. Nothing that a program saved with `fsync` was lost in any run.
+
 # Benchmark, 28 December 2026
 
 One PC (23 GB of memory, cache on its SSD), home line of 158 Mbps down and 278 up, real Cloudflare R2. Attic at 2d55c85, JuiceFS 1.4.2, ZeroFS and geesefs as downloaded on 27 December. Contestants took turns.

@@ -51,8 +51,16 @@ fn id(ino: INodeNo) -> u32 {
 fn no(x: i32) -> Errno {
     Errno::from_i32(x)
 }
-fn uninvited(r: &Request) -> bool {
-    std::fs::read_to_string(format!("/proc/{}/comm", r.pid())).is_ok_and(|c| UNINVITED.contains(&c.trim_end()))
+fn uninvited(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| UNINVITED.contains(&c.trim_end()))
+}
+/// The file manager Folio makes a preview: it reads whole pictures, but only of the files on the screen, so the next
+/// ones are not wanted. It copies from the same kind of thread, but opens the file in another way for that.
+fn previews(pid: u32, f: OpenFlags) -> bool {
+    let of = |pid: &str, what: &str| std::fs::read_to_string(format!("/proc/{pid}/{what}")).unwrap_or_default();
+    let s = of(&pid.to_string(), "status");
+    let main = s.lines().find_map(|l| l.strip_prefix("Tgid:")).unwrap_or_default().trim();
+    f.0 & libc::O_NONBLOCK == 0 && s.starts_with("Name:\tThread (pooled)") && of(main, "comm").trim_end() == "folio"
 }
 
 impl Attic {
@@ -300,8 +308,12 @@ impl Filesystem for Attic {
             Err(x) => return reply.error(no(x)),
         };
         // The content of a small file is wanted right after the open, so start now.
-        if n.is_packed() && (self.d.cache.present(n.first) || !uninvited(r)) {
+        if n.is_packed() && (self.d.cache.present(n.first) || !uninvited(r.pid())) {
             self.d.cache.touch(n.first, n.aux, n.aux + n.size as u32);
+        }
+        if n.is_large() && f.acc_mode() == OpenAccMode::O_RDONLY {
+            let (d, pid) = (self.d.clone(), r.pid());
+            self.rt.spawn_blocking(move || d.stroll(i, || !uninvited(pid) && !previews(pid, f)));
         }
         let (fh, flags, direct) = self.begin(i, &n, f.acc_mode() != OpenAccMode::O_RDONLY, &reply);
         match direct {
@@ -328,7 +340,7 @@ impl Filesystem for Attic {
     }
     fn read(&self, r: &Request, ino: INodeNo, _fh: FileHandle, off: u64, size: u32, _f: OpenFlags, _l: Option<LockOwner>, reply: ReplyData) {
         let i = id(ino);
-        match self.d.read(i, off, size as usize, Some(&|| !uninvited(r))) {
+        match self.d.read(i, off, size as usize, Some(&|| !uninvited(r.pid()))) {
             Ok(Some(v)) => reply.data(&v),
             Err(x) => reply.error(no(x)),
             Ok(None) => {
@@ -544,6 +556,8 @@ fn main() -> io::Result<()> {
             });
             let k = d.clone();
             std::thread::spawn(move || k.keep());
+            let k = d.clone();
+            std::thread::spawn(move || k.save());
             // At shutdown the drive may still be in use, so that it cannot be unmounted first.
             let last = d.clone();
             let at = std::fs::canonicalize(dir)?;

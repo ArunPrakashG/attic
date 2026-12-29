@@ -91,9 +91,23 @@ struct Stream {
     cross: bool,
 }
 
+/// What programs lately read of one large file.
+#[derive(Clone, Copy)]
+struct Seen {
+    first: u32,
+    /// The pieces of its first block, how many blocks, and the last of them.
+    head: u16,
+    blocks: u32,
+    last: u32,
+}
+
 #[derive(Default)]
 struct Predict {
     streams: Vec<Stream>,
+    /// The large files read last, newest last.
+    seen: Vec<Seen>,
+    /// When someone who goes through a folder last looked only at the start of each file.
+    glance: Option<Instant>,
     /// The last read: block, start, end.
     prev: (u32, u32, u32),
     /// Blocks in the order of their first use, this session.
@@ -295,7 +309,12 @@ impl Cache {
     }
     /// Makes a block count as just used.
     pub fn used(&self, b: u32) -> bool {
-        self.t[b].stamp.store(self.clock.load(Relaxed), Relaxed);
+        let x = &self.t[b];
+        x.stamp.store(self.clock.load(Relaxed), Relaxed);
+        x.read.store(u16::MAX, Relaxed);
+        if x.used.swap(2, Relaxed) != 2 {
+            self.predict.lock().unwrap().now.push(b);
+        }
         self.visit(b);
         true
     }
@@ -881,10 +900,25 @@ impl Cache {
         }).last().unwrap_or(b);
         {
             let mut p = self.predict.lock().unwrap();
+            if key != PACKED {
+                let was = p.seen.iter().position(|s| s.first == key - 1).map(|i| p.seen.remove(i));
+                let mut s = was.unwrap_or(Seen { first: key - 1, head: 0, blocks: 0, last: NONE });
+                if here.k == 0 {
+                    s.head |= if want == ALL { u16::MAX } else { want as u16 };
+                }
+                s.blocks += (s.last != b) as u32;
+                s.last = b;
+                if p.seen.len() >= 16 {
+                    p.seen.remove(0);
+                }
+                p.seen.push(s);
+            }
+            // The kernel reads a little more than a program asks for. That is not yet going through the file.
+            let glance = p.glance.is_some_and(|x| x.elapsed() < Duration::from_secs(2)) && key != PACKED && here.k == 0 && end <= 512 << 10;
             let prev = std::mem::replace(&mut p.prev, (b, at, end));
             if prev.0 == b && !first_use {
                 // A second read in the same block of a big file, right behind the first: a real read-through, not a jump.
-                let follows = key != PACKED && at >= prev.1 && at <= prev.2.saturating_add(256 << 10);
+                let follows = key != PACKED && !glance && at >= prev.1 && at <= prev.2.saturating_add(256 << 10);
                 if follows && let Some(s) = p.streams.iter_mut().find(|s| s.last == b && s.upto == b) {
                     s.upto = goes_on(b + s.window, s.cross);
                     near = (b..=s.upto).collect();
@@ -940,7 +974,10 @@ impl Cache {
                     p.streams.push(s);
                 }
                 None => {
-                    let to = if known || (key != PACKED && here.k != 0) { b } else { goes_on(b + 2, false) };
+                    if glance {
+                        near.clear();
+                    }
+                    let to = if glance || known || (key != PACKED && here.k != 0) { b } else { goes_on(b + 2, false) };
                     near.extend(b + 1..=to);
                     if p.streams.len() >= 16 {
                         p.streams.remove(0);
@@ -953,6 +990,22 @@ impl Cache {
         let (single, full): (Vec<_>, Vec<_>) = far.into_iter().partition(|x| few(x.1) && self.need(x.0, 0, 1) != ALL);
         single.into_iter().for_each(|(n, parts)| self.ask(n, parts));
         self.request(&full.into_iter().map(|x| x.0).collect::<Vec<_>>(), far_how);
+    }
+
+    /// How many pieces programs lately read of a large file, and which ones of its first block.
+    pub fn seen(&self, first: u32) -> Option<(u32, u16)> {
+        let p = self.predict.lock().unwrap();
+        p.seen.iter().find(|s| s.first == first).map(|s| (s.blocks.saturating_sub((s.head != 0) as u32) * PIECES + s.head.count_ones(), s.head))
+    }
+    pub fn glance(&self, on: bool) {
+        self.predict.lock().unwrap().glance = on.then(Instant::now);
+    }
+    /// Fetches what someone who goes through a folder will read next: these blocks, or only some pieces of the first.
+    pub fn ahead(self: &Arc<Self>, blocks: &[u32], head: Option<u16>) {
+        match head {
+            Some(parts) => blocks.iter().take(1).for_each(|&b| if self.list.place(b).loc.clen > 0 { self.ask(b, parts) }),
+            None => self.request(blocks, How::Sure),
+        }
     }
 
     /// Starts fetching what a program waits for.
