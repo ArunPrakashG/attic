@@ -119,6 +119,24 @@ fn thin(live: u64, end: u64) -> bool {
     live * 10 < end * 6 && live < BLOCK / 2
 }
 
+/// Someone who opens the large files of a folder in the order of their names.
+struct Stroll {
+    dir: u32,
+    last: u32,
+    /// The large files there, in order, and when that was looked up.
+    files: Vec<u32>,
+    read: Option<Instant>,
+    /// Where they are in it, how far things were fetched ahead, how many steps they took in order, and how many
+    /// files to fetch ahead.
+    at: usize,
+    upto: usize,
+    hits: u32,
+    ahead: usize,
+    /// What they read of each file: all of it, or these pieces of the start. And when they were here last.
+    part: Option<Option<u16>>,
+    when: Instant,
+}
+
 pub struct Drive {
     pub tree: RwLock<Tree>,
     pub cache: Arc<Cache>,
@@ -132,6 +150,7 @@ pub struct Drive {
     opens: Mutex<HashMap<u32, u32>>,
     /// How many folders are being read, and the further names that became a file's only one meanwhile.
     walks: Mutex<(u32, HashMap<u32, u32>)>,
+    strolls: Mutex<Vec<Stroll>>,
     /// Large files whose new size and time are not in the journal yet.
     changed: Mutex<HashSet<u32>>,
     /// How often small files that are open now were synced.
@@ -289,7 +308,7 @@ impl Drive {
         fs::write(&home, store.address())?;
         let d = Drive {
             tree: RwLock::new(Tree::new(list)), cache: Arc::new(cache), journal: journal.clone(), store, bufs: Default::default(), nbufs: 0.into(),
-            packs: Mutex::new(Packs { sealed: packs.into_iter().collect(), ..Default::default() }), marks: Mutex::new(m), opens: Default::default(), walks: Default::default(), changed: Default::default(),
+            packs: Mutex::new(Packs { sealed: packs.into_iter().collect(), ..Default::default() }), marks: Mutex::new(m), opens: Default::default(), walks: Default::default(), strolls: Default::default(), changed: Default::default(),
             often: Default::default(), last_commit: 0.into(), limits, messy: false.into(), tidied: 0.into(), sending: Default::default(), flying: tokio::sync::Semaphore::new(FLYING), dir: dir.into(), _lock: lock,
         };
         if !clean {
@@ -926,6 +945,102 @@ impl Drive {
         let n = t.get(id).ok_or(libc::ENOENT)?;
         *self.opens.lock().unwrap().entry(id).or_default() += 1;
         Ok(n)
+    }
+    /// A program opened a large file to read it. When it goes through a folder that way, the same part of the next
+    /// files is fetched in advance. may_fetch says whether this reader can make the drive fetch things.
+    pub fn stroll(&self, id: u32, may_fetch: impl Fn() -> bool) {
+        let Ok(n) = self.node(id) else { return };
+        let mut all = self.strolls.lock().unwrap();
+        let Some(k) = all.iter().position(|s| s.dir == n.parent) else {
+            if all.len() >= 8 {
+                all.remove(0);
+            }
+            // Someone who just went through another folder goes on the same way here.
+            let before = all.iter().rev().find(|s| s.hits >= 2 && s.when.elapsed() < Duration::from_secs(2)).map(|s| (s.ahead, s.part));
+            let mut s = Stroll { dir: n.parent, last: id, files: vec![], read: None, at: 0, upto: 0, hits: 0, ahead: 2, part: None, when: Instant::now() };
+            if let Some((ahead, part)) = before {
+                self.look_in(&mut s);
+                if s.files.first() == Some(&id) {
+                    (s.hits, s.ahead, s.part) = (1, ahead / 2, part);
+                    self.stroll_to(&mut s, 0, may_fetch);
+                }
+            }
+            all.push(s);
+            return;
+        };
+        let mut s = all.remove(k);
+        if s.last != id {
+            let mut at = s.files.iter().position(|&f| f == id);
+            if at.is_none() && s.read.is_none_or(|x| x.elapsed() > Duration::from_secs(5)) {
+                self.look_in(&mut s);
+                s.at = s.files.iter().position(|&f| f == s.last).unwrap_or(0);
+                (s.upto, s.hits) = (s.at, 0);
+                at = s.files.iter().position(|&f| f == id);
+            }
+            if let Some(at) = at {
+                self.stroll_to(&mut s, at, may_fetch);
+            }
+            s.last = id;
+        }
+        s.when = Instant::now();
+        all.push(s);
+    }
+    fn look_in(&self, s: &mut Stroll) {
+        let t = self.tree.read().unwrap();
+        s.files = t.list.kids(s.dir).into_iter().filter(|&f| t.get(f).is_some_and(|n| n.is_large() && !n.is_link())).collect();
+        s.read = Some(Instant::now());
+    }
+    fn stroll_to(&self, s: &mut Stroll, at: usize, may_fetch: impl Fn() -> bool) {
+        // Several files are often open at once, so they do not come quite in order.
+        if at <= s.at && at + 8 > s.at && at > 0 {
+            return;
+        }
+        if at < s.at || at > s.at + 4 || at == 0 && s.part.is_none() {
+            if s.hits >= 2 {
+                self.cache.glance(false);
+            }
+            (s.at, s.upto, s.hits, s.ahead, s.part) = (at, at, 0, 2, None);
+            return;
+        }
+        (s.at, s.hits) = (at, s.hits + 1);
+        s.upto = s.upto.max(at);
+        if s.hits < 2 {
+            return;
+        }
+        // How much of the files before this one was read: more than half of one of them, or only the start of each.
+        let t = self.tree.read().unwrap();
+        let (mut head, mut whole) = (0, false);
+        for f in &s.files[at.saturating_sub(5)..at] {
+            let Some(n) = t.get(*f).filter(|n| n.is_large()) else { continue };
+            if let Some((pieces, h)) = self.cache.seen(n.first) {
+                head |= h;
+                whole |= pieces as u64 * 2 >= n.size.div_ceil(PIECE as u64);
+            }
+        }
+        if head != 0 || whole {
+            s.part = Some((!whole).then_some(head));
+        }
+        let Some(part) = s.part else { return };
+        let whole = part.is_none();
+        self.cache.glance(!whole);
+        if (s.upto - at) * 2 > s.ahead || !may_fetch() {
+            return;
+        }
+        s.ahead = (s.ahead * 2).min(64);
+        let mut room = (self.cache.limit.load(Relaxed) / 16).min(64);
+        for k in at + 1..s.files.len().min(at + 1 + s.ahead) {
+            let Some(n) = t.get(s.files[k]).filter(|n| n.is_large()) else { continue };
+            let blocks = (n.size.div_ceil(BLOCK) as u32).min(if whole { 16 } else { 1 });
+            if room == 0 {
+                break;
+            }
+            room = room.saturating_sub(blocks);
+            if k > s.upto {
+                let v: Vec<u32> = (0..blocks).filter_map(|k| t.block(&n, k)).collect();
+                self.cache.ahead(&v, part);
+                s.upto = k;
+            }
+        }
     }
     pub fn closed(&self, id: u32) {
         if let Err(x) = self.settle(id) {

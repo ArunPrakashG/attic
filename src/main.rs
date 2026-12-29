@@ -51,8 +51,8 @@ fn id(ino: INodeNo) -> u32 {
 fn no(x: i32) -> Errno {
     Errno::from_i32(x)
 }
-fn uninvited(r: &Request) -> bool {
-    std::fs::read_to_string(format!("/proc/{}/comm", r.pid())).is_ok_and(|c| UNINVITED.contains(&c.trim_end()))
+fn uninvited(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| UNINVITED.contains(&c.trim_end()))
 }
 
 impl Attic {
@@ -300,8 +300,12 @@ impl Filesystem for Attic {
             Err(x) => return reply.error(no(x)),
         };
         // The content of a small file is wanted right after the open, so start now.
-        if n.is_packed() && (self.d.cache.present(n.first) || !uninvited(r)) {
+        if n.is_packed() && (self.d.cache.present(n.first) || !uninvited(r.pid())) {
             self.d.cache.touch(n.first, n.aux, n.aux + n.size as u32);
+        }
+        if n.is_large() && f.acc_mode() == OpenAccMode::O_RDONLY {
+            let (d, pid) = (self.d.clone(), r.pid());
+            self.rt.spawn_blocking(move || d.stroll(i, || !uninvited(pid)));
         }
         let (fh, flags, direct) = self.begin(i, &n, f.acc_mode() != OpenAccMode::O_RDONLY, &reply);
         match direct {
@@ -328,7 +332,7 @@ impl Filesystem for Attic {
     }
     fn read(&self, r: &Request, ino: INodeNo, _fh: FileHandle, off: u64, size: u32, _f: OpenFlags, _l: Option<LockOwner>, reply: ReplyData) {
         let i = id(ino);
-        match self.d.read(i, off, size as usize, Some(&|| !uninvited(r))) {
+        match self.d.read(i, off, size as usize, Some(&|| !uninvited(r.pid()))) {
             Ok(Some(v)) => reply.data(&v),
             Err(x) => reply.error(no(x)),
             Ok(None) => {
