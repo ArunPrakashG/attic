@@ -54,6 +54,14 @@ fn no(x: i32) -> Errno {
 fn uninvited(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| UNINVITED.contains(&c.trim_end()))
 }
+/// The file manager Folio makes a preview: it reads whole pictures, but only of the files on the screen, so the next
+/// ones are not wanted. It copies from the same kind of thread, but opens the file in another way for that.
+fn previews(pid: u32, f: OpenFlags) -> bool {
+    let of = |pid: &str, what: &str| std::fs::read_to_string(format!("/proc/{pid}/{what}")).unwrap_or_default();
+    let s = of(&pid.to_string(), "status");
+    let main = s.lines().find_map(|l| l.strip_prefix("Tgid:")).unwrap_or_default().trim();
+    f.0 & libc::O_NONBLOCK == 0 && s.starts_with("Name:\tThread (pooled)") && of(main, "comm").trim_end() == "folio"
+}
 
 impl Attic {
     fn attr(&self, i: u32, n: &Node) -> FileAttr {
@@ -305,7 +313,7 @@ impl Filesystem for Attic {
         }
         if n.is_large() && f.acc_mode() == OpenAccMode::O_RDONLY {
             let (d, pid) = (self.d.clone(), r.pid());
-            self.rt.spawn_blocking(move || d.stroll(i, || !uninvited(pid)));
+            self.rt.spawn_blocking(move || d.stroll(i, || !uninvited(pid) && !previews(pid, f)));
         }
         let (fh, flags, direct) = self.begin(i, &n, f.acc_mode() != OpenAccMode::O_RDONLY, &reply);
         match direct {
