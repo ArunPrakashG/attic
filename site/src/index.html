@@ -34,6 +34,7 @@
   <h1>Add storage to your PC without buying a drive</h1>
   <p class="lead">Attic looks like a folder. The files live in your own Cloudflare R2 or AWS S3 storage, and download only when you open them.</p>
   <p class="acts"><a class="btn" href="#how">See how it works</a><a class="btn ghost" href="#cost">Work out the cost</a></p>
+  <p class="note">Attic is experimental. It runs on Linux, and you build it yourself from the <a href="https://github.com/ArunPrakashG/attic">code on GitHub</a>. Keep another copy of anything you can’t lose.</p>
   <div class="desk" id="desk" role="img" aria-label="A desktop. In the Attic folder a 4.2 GB video is opened and plays at once, then the viewer jumps ahead, closes it and opens it again. A counter shows how little is downloaded.">
     <canvas id="wall"></canvas>
     <div class="win files">
@@ -122,7 +123,7 @@
   <div class="bench"><p id="jobt" role="status">Read 1,000 small files, one after another, in seconds</p><div class="rivals" id="rivals"><div class="me"><span>Attic</span><span>1.5 s</span></div><div><span>ZeroFS</span><span>2.5 s</span></div><div><span>JuiceFS</span><span>95 s</span></div><div><span>geesefs</span><span>98 s</span></div><div><span>rclone</span><span>106 s</span></div></div><p id="jobn" class="mute">Attic and ZeroFS keep small files packed together. The others ask for each file separately.</p></div>
   <p class="note">Measured on 28 December 2026 with a 158 Mbps line and Cloudflare R2, middle of three runs, rclone one run. Attic was tuned on this same PC, so the gap may be smaller elsewhere.</p>
   <div class="scroll"><table class="tools"><caption>What each tool is made for</caption><thead><tr><th scope="col">Tool</th><th scope="col">Files kept in</th><th scope="col">App costs</th><th scope="col">Runs on</th><th scope="col">Own encryption</th><th scope="col">Several PCs</th><th scope="col">Choose it when</th></tr></thead><tbody>
-    <tr class="us"><th scope="row">Attic</th><td data-l="Files kept in">Your own R2, S3 or similar</td><td data-l="App costs">Nothing for the app, once released</td><td data-l="Runs on">Linux. Mac is being built</td><td data-l="Own encryption">Planned</td><td data-l="Several PCs">Planned</td><td data-l="Choose it when">You want more room on your PC for everyday work</td></tr>
+    <tr class="us"><th scope="row">Attic</th><td data-l="Files kept in">Your own R2, S3 or similar</td><td data-l="App costs">Nothing for the app</td><td data-l="Runs on">Linux. Mac is being built</td><td data-l="Own encryption">Planned</td><td data-l="Several PCs">Planned</td><td data-l="Choose it when">You want more room on your PC for everyday work</td></tr>
     <tr><th scope="row">ZeroFS</th><td data-l="Files kept in">Your own S3, Google or Azure storage</td><td data-l="App costs">Free, open source</td><td data-l="Runs on">Linux, Mac, FreeBSD</td><td data-l="Own encryption">Always</td><td data-l="Several PCs">Yes, through one server</td><td data-l="Choose it when">You need encryption today, or want to serve the drive to a network</td></tr>
     <tr><th scope="row">JuiceFS</th><td data-l="Files kept in">Your own, plus a database for the file list</td><td data-l="App costs">Free, open source</td><td data-l="Runs on">Linux, Mac, Windows</td><td data-l="Own encryption">Optional</td><td data-l="Several PCs">Yes, thousands</td><td data-l="Choose it when">Many servers work on the same files</td></tr>
     <tr><th scope="row">rclone mount</th><td data-l="Files kept in">Your own, on over 70 services</td><td data-l="App costs">Free, open source</td><td data-l="Runs on">Linux, Mac, Windows</td><td data-l="Own encryption">Optional</td><td data-l="Several PCs">Yes, with a delay</td><td data-l="Choose it when">You want to reach a service the others don’t support</td></tr>
@@ -162,13 +163,14 @@
     <li class="done"><h3>Works today</h3><ul><li><b>A full drive on Linux</b>Everything in the list above, in daily use.</li><li><b>Tested for bad days</b>Dropped lines and power cuts in the middle of a save.</li></ul></li>
     <li class="now"><h3>Being built</h3><ul><li><b>Faster build folders</b>Compiling a large project makes more files than the cache can hold. It should still run at close to SSD speed.</li><li><b>Mac version</b>It runs on a Mac already and needs more testing.</li><li><b>A long test with a real project</b>The source and builds of a large game live on the drive during daily work.</li></ul></li>
     <li class=""><h3>Next</h3><ul><li><b>One drive on two computers</b>Changes from both are combined. If both changed the same file, you keep both versions.</li><li><b>Encryption before upload</b>Your storage provider would hold only data it can’t read.</li><li><b>File tags</b>Labels and notes that some programs, such as the Mac’s Finder, attach to files.</li></ul></li>
-    <li class=""><h3>After that</h3><ul><li><b>Public release</b>The code goes out as open source once encryption is in.</li></ul></li>
+    <li class=""><h3>After that</h3><ul><li><b>First release</b>Attic stays experimental until encryption is in. The code is already public.</li></ul></li>
   </ol>
 </section>
 
 <section id="limits" class="band"><div class="wrap">
   <h2>Know this before you rely on it</h2>
   <dl>
+    <div><dt>It’s experimental</dt><dd>It has run on one PC so far. Expect bugs, and changes in how it stores files.</dd></div>
     <div><dt>It isn’t a backup</dt><dd>Delete a file in Attic and it’s gone from your storage too.</dd></div>
     <div><dt>Uncached files need a connection</dt><dd>Offline, only the files in your cache open.</dd></div>
     <div><dt>One computer at a time</dt><dd>Two computers must not use the same drive until sharing is ready.</dd></div>
@@ -178,6 +180,6 @@
   </dl>
 </div></section>
 </main>
-<footer><div class="wrap"><h2>Open source, once it’s ready</h2><p>Attic is in daily use on its maker’s own PC first. The code will be public when it has proved itself there.</p><p class="note">Made by <a href="https://arunprakashg.com/" rel="author">Arun Prakash</a>. Not connected with Cloudflare or Amazon.</p></div></footer>
+<footer><div class="wrap"><h2>Experimental, with public code</h2><p>Attic is in daily use on its maker’s own PC. Read the code, try it or report a problem <a href="https://github.com/ArunPrakashG/attic">on GitHub</a>.</p><p class="note">Made by <a href="https://arunprakashg.com/" rel="author">Arun Prakash</a>. Not connected with Cloudflare or Amazon.</p></div></footer>
 </body>
 </html>

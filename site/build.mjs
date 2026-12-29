@@ -22,5 +22,5 @@ for (const m of body.matchAll(re)) {
 }
 const md = out.join('\n\n').replace(/(\n- [^\n]*)\n(?=\n- )/g, '$1') + '\n'; wr('dist/index.md', md);
 if (/undefined|<\w/.test(md)) throw new Error('markdown copy is broken');
-wr('dist/llms.txt', '# Attic\n\n> ' + html.match(/name="description" content="([^"]*)"/)[1] + ' It works on Linux today, is not released yet, and is not a backup.\n\n## Pages\n\n- [The whole page as Markdown](https://attic.arunprakashg.com/index.md): how it works, measured speed, comparison with other tools, features, cost, roadmap and limits\n\n## Maker\n\n- [Arun Prakash](https://arunprakashg.com/)\n');
+wr('dist/llms.txt', '# Attic\n\n> ' + html.match(/name="description" content="([^"]*)"/)[1] + ' It is experimental, works on Linux today, and is not a backup. The code is at https://github.com/ArunPrakashG/attic.\n\n## Pages\n\n- [The whole page as Markdown](https://attic.arunprakashg.com/index.md): how it works, measured speed, comparison with other tools, features, cost, roadmap and limits\n\n## Maker\n\n- [Arun Prakash](https://arunprakashg.com/)\n');
 console.log('built', css, js);
