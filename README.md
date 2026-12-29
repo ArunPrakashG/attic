@@ -113,4 +113,6 @@ Checks and benchmarks are described in [bench/README.md](bench/README.md).
 
 ---
 
-Made by [Arun Prakash](https://arunprakashg.com). Not connected with Cloudflare or Amazon.
+Copyright 2026 [Arun Prakash](https://arunprakashg.com). Licensed under the [GNU AGPL, version 3](LICENSE): you may use, change and share Attic, and if you share a changed version or let people use one over a network, you must offer them its source under the same licence. The font of the site has [its own licence](site/public/font-license.txt).
+
+Not connected with Cloudflare or Amazon.
