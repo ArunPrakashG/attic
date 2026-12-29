@@ -544,6 +544,8 @@ fn main() -> io::Result<()> {
             });
             let k = d.clone();
             std::thread::spawn(move || k.keep());
+            let k = d.clone();
+            std::thread::spawn(move || k.save());
             // At shutdown the drive may still be in use, so that it cannot be unmounted first.
             let last = d.clone();
             let at = std::fs::canonicalize(dir)?;

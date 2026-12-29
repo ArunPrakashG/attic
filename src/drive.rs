@@ -1029,19 +1029,26 @@ impl Drive {
             }
             self.log_changed(None);
             self.cache.trim();
-            let mut r = self.journal.write_out();
-            if n % 150 == 0 {
-                r = r.and(self.cache.note_arrivals());
+            if let Err(x) = self.journal.write_out() {
+                eprintln!("cannot write the journal: {x}");
             }
-            if n % 25 == 0 && !self.cache.idle() {
+        }
+    }
+    /// Puts everything on the disk now and then, for a power cut. Beside the loop above, because a busy disk
+    /// takes seconds for it, and what was closed meanwhile must not wait for that.
+    pub fn save(&self) {
+        for n in 1u32.. {
+            std::thread::sleep(Duration::from_secs(5));
+            let mut r = if n % 6 == 0 { self.cache.note_arrivals() } else { Ok(()) };
+            if !self.cache.idle() {
                 self.log_changed(None);
                 r = r.and(self.cache.sync(true));
             }
-            if n % 1500 == 0 {
+            if n % 60 == 0 {
                 r = r.and(self.cache.save_order());
             }
             if let Err(x) = r {
-                eprintln!("cannot write the journal: {x}");
+                eprintln!("cannot save on the disk: {x}");
             }
         }
     }

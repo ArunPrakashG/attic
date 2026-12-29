@@ -212,6 +212,7 @@ const SYNC: u8 = 12;
 const BOOT: u8 = 13;
 const DATA: u8 = 14;
 const SAVED: u8 = 15;
+const UPTO: u8 = 18;
 // In the bucket too:
 const CUTS: u8 = 16;
 const PART: u8 = 17;
@@ -241,6 +242,8 @@ pub enum Rec<'a> {
     /// The same, but content written since the last Sync is in the Data records.
     Saved,
     Data { b: u32, at: u32, data: &'a [u8] },
+    /// Follows Sync or Saved: the mark speaks only of what is before this place in the journal.
+    Upto(u64),
     Boot(u128),
 }
 
@@ -273,6 +276,7 @@ impl Rec<'_> {
             Rec::Cut => w(CUT, &[]),
             Rec::Sent => w(SENT, &[]),
             Rec::Sync => w(SYNC, &[]),
+            Rec::Upto(p) => w(UPTO, &[p as u32, (p >> 32) as u32]),
             Rec::Boot(x) => w(BOOT, &[x as u32, (x >> 32) as u32, (x >> 64) as u32, (x >> 96) as u32]),
         }
     }
@@ -284,7 +288,7 @@ impl Rec<'_> {
         while p < data.len() {
             let tag = data[p];
             p += 1;
-            let words = match tag { NODE => 4, DEAD | DIRTY | HERE | GONE => 1, RUN | BOOT => 4, LOC | COUNT | PART => 5, SEG => 2, DATA => 3, CUTS => 9, CUT | SENT | SYNC | SAVED => 0, _ => return Err(bad()) };
+            let words = match tag { NODE => 4, DEAD | DIRTY | HERE | GONE => 1, RUN | BOOT => 4, UPTO => 2, LOC | COUNT | PART => 5, SEG => 2, DATA => 3, CUTS => 9, CUT | SENT | SYNC | SAVED => 0, _ => return Err(bad()) };
             let s = data.get(p..p + words * 4).ok_or_else(bad)?;
             p += words * 4;
             let w = |i: usize| u32::from_le_bytes(s[i * 4..i * 4 + 4].try_into().unwrap());
@@ -317,6 +321,7 @@ impl Rec<'_> {
                 SENT => Rec::Sent,
                 SYNC => Rec::Sync,
                 SAVED => Rec::Saved,
+                UPTO => Rec::Upto(w(0) as u64 | (w(1) as u64) << 32),
                 DATA => {
                     let data = data.get(p..p + w(2) as usize).ok_or_else(bad)?;
                     p += data.len();
