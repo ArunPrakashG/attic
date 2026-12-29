@@ -16,10 +16,12 @@ Attic looks like a folder. The files live in your own Cloudflare R2 or AWS S3 st
 - **An ordinary folder.** Git, compilers and SQLite work in it, and so do hard links.
 - **Works offline** with what is on your PC. Changes are sent when you're back.
 
-> [!IMPORTANT]
-> Attic adds space. It isn't a backup: a file you delete here is gone from your storage too.
+> [!WARNING]
+> Attic is experimental. It has run on one PC so far. Expect bugs, and changes in how it stores files.
+>
+> It isn't a backup: a file you delete here is gone from your storage too. Keep another copy of anything you can't lose.
 
-It runs on Linux and is in daily use on its maker's own PC. It isn't released yet.
+It runs on Linux and is in daily use on its maker's own PC. There is no ready-made download yet, so you build it yourself.
 
 ## Use it
 
