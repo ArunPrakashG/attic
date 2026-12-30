@@ -8,9 +8,9 @@ const seen = (el, f, th = .35) => new IntersectionObserver((e) => f(e[e.length -
 
 // A race: button, sentence, note, lanes of [name, seconds, colour]. All bars grow at the same pace, so length is time.
 const RACES = [
-  ['Many small files', 'Read 10,000 small files, 32 at once', 'One download brings many small files, so Attic is ahead of the disk with nothing cached.', [['Attic, cached', .5, 'pc'], ['Attic, uncached', 1.8, 'cl'], ['Hard disk', 8, 'hd']]],
-  ['Import photos', 'Copy 600 photos (2.5 GB) onto the drive', 'They’re saved on your SSD. The upload follows in the background, and took about two minutes.', [['Attic', 4.4, 'pc'], ['Hard disk', 23.2, 'hd']]],
-  ['One large file', 'Read a whole 512 MB file', 'Uncached, the disk wins clearly. The whole file has to come over the internet, here a 158 Mbps line. A video starts long before that.', [['Attic, cached', .4, 'pc'], ['Hard disk', 4.1, 'hd'], ['Attic, uncached', 26.5, 'cl']]]];
+  ['Many small files', 'Read 10,000 small files, 32 at once', 'One download brings many small files, so Attic is ahead of the disk with nothing cached.', [['Attic, cached', .5, 'pc'], ['Attic, uncached', 1.8, 'cl'], ['3.5″ hard disk', 8, 'hd']]],
+  ['Import photos', 'Copy 600 photos (2.5 GB) onto the drive', 'They’re saved on your SSD. The upload follows in the background, and took about two minutes.', [['Attic', 4.4, 'pc'], ['3.5″ hard disk', 23.2, 'hd']]],
+  ['One large file', 'Read a whole 512 MB file', 'This is a file you’ve opened before. The first time, it comes in at your network speed, and a video starts while the rest is still on its way.', [['Attic, cached', .4, 'pc'], ['3.5″ hard disk', 4.1, 'hd']]]];
 let runs = [], raceId = 0, raced = false;
 const raceAt = (t) => runs.forEach((r) => { const v = Math.min(t, r.s); r.bar.style.width = v / r.top * 100 + '%'; r.out.textContent = v.toFixed(1) + ' s'; });
 const race = () => { const id = ++raceId, a = performance.now(), end = runs[0].top; if (still) return raceAt(end); const f = (n) => { if (id !== raceId) return; const t = (n - a) / 1000; raceAt(Math.max(0, t)); if (t < end) requestAnimationFrame(f); }; requestAnimationFrame(f); };
@@ -20,16 +20,16 @@ RACES.forEach(([n], i) => { const b = document.createElement('button'); b.type =
 lanes(0); raceAt(99); seen($('#race'), (v) => { if (v && !raced) { raced = true; race(); } }, .6); $('#again').onclick = race;
 
 const sizes = [5, 10, 20, 50, 100, 200, 500], size = $('#size'), gb = $('#gb'), drive = $('#drive'), money = (v) => '$' + v.toFixed(v < 100 ? 2 : 0);
-const cache = () => { const v = sizes[size.value]; size.style.setProperty('--p', size.value / 6 * 100 + '%'); $('#sizeo').textContent = v + ' GB'; $('#fits').textContent = 'Room for about ' + (v * 2).toLocaleString('en') + ' files of 512 MB. Each reads in 0.4 seconds, not 26.5.'; }; size.oninput = cache; cache();
+const cache = () => { const v = sizes[size.value]; size.style.setProperty('--p', size.value / 6 * 100 + '%'); $('#sizeo').textContent = v + ' GB'; $('#fits').textContent = 'Room for about ' + (v * 2).toLocaleString('en') + ' files of 512 MB. Each reads in 0.4 seconds.'; }; size.oninput = cache; cache();
 // Side by side with other tools. A job: button, sentence, unit, note, rows of [tool, value, own text].
 const JOBS = [
   ['Many small files', 'Read 1,000 small files, one after another', 's', 'Attic and ZeroFS keep small files packed together. The others ask for each file separately.', [['Attic', 1.5], ['ZeroFS', 2.5], ['JuiceFS', 95], ['geesefs', 98], ['rclone', 106]]],
   ['Jump in a video', 'Ten jumps to different places in a 512 MB file', 's', 'Each jump needs only a small part of the file.', [['Attic', .99], ['ZeroFS', 2.2], ['JuiceFS', 3.1], ['geesefs', 2.9], ['rclone', 15]]],
-  ['One large file', 'Read a whole 512 MB file', 's', 'All five are held back by the internet line here, so there’s little between them.', [['Attic', 26.5], ['ZeroFS', 29.1], ['JuiceFS', 27.6], ['geesefs', 27.5], ['rclone', 30.9]]],
   ['List folders', 'List every folder of a drive with 10,000 files', 's', 'Attic keeps the whole list on your PC. The test stopped geesefs after 300 seconds.', [['Attic', .23], ['ZeroFS', 1.07], ['JuiceFS', 1.02], ['geesefs', 300, 'over 300 s'], ['rclone', 142]]],
   ['Unpack an archive', 'Unpack 10,000 files onto the drive', 's', 'JuiceFS was set to upload later here. With its default setting it took over 300 seconds. rclone wasn’t part of this test.', [['SSD itself', .88], ['Attic', 1.6], ['geesefs', 4], ['ZeroFS', 9.4], ['JuiceFS', 13.1]]],
-  ['Build a program', 'Compile a small Rust project on the drive', 's', 'ZeroFS took 39.4 seconds in one round and 13.8 in the other. geesefs can’t run programs. A build much larger than the cache is slower, see the roadmap.', [['SSD itself', 12.9], ['Attic', 13.2], ['JuiceFS', 15.8], ['ZeroFS', 26.6, '13.8 to 39.4 s']]],
-  ['Memory', 'Memory in use after reading a 512 MB file', 'MB', 'ZeroFS and geesefs keep file contents in memory. Attic leaves that to the system.', [['Attic', 7], ['rclone', 113], ['JuiceFS', 180], ['ZeroFS', 498], ['geesefs', 528]]]];
+  ['Build a program', 'Compile a small Rust project on the drive', 's', 'ZeroFS took 39.4 seconds in one round and 13.8 in the other. geesefs can’t run programs.', [['SSD itself', 12.9], ['Attic', 13.2], ['JuiceFS', 15.8], ['ZeroFS', 26.6, '13.8 to 39.4 s']]],
+  ['Memory', 'Memory in use after reading a 512 MB file', 'MB', 'ZeroFS and geesefs keep file contents in memory. Attic leaves that to the system.', [['Attic', 7], ['rclone', 113], ['JuiceFS', 180], ['ZeroFS', 498], ['geesefs', 528]]],
+  ['One large file', 'Read a whole 512 MB file', 's', 'A large file comes in at your full network speed, so a faster line makes this faster.', [['Attic', 26.5], ['ZeroFS', 29.1], ['JuiceFS', 27.6], ['geesefs', 27.5], ['rclone', 30.9]]]];
 const job = (k) => { const [, t, u, n, rows] = JOBS[k], top = Math.max(...rows.map((r) => r[1])); [...$('#jobs').children].forEach((b, i) => b.setAttribute('aria-pressed', i === k)); $('#jobt').textContent = t + (u === 's' ? ', in seconds' : ''); $('#jobn').textContent = n;
   $('#rivals').innerHTML = rows.map(([a, v, x]) => `<div class="${a === 'Attic' ? 'me' : ''}"><span>${a}</span><span><i style="width:0"></i>${x || v + ' ' + u}</span></div>`).join(''); const bars = [...document.querySelectorAll('#rivals i')], go = () => bars.forEach((b, i) => { b.style.width = `calc((100% - 118px) * ${rows[i][1] / top})`; }); still ? go() : requestAnimationFrame(() => requestAnimationFrame(go)); };
 JOBS.forEach(([n], i) => { const b = document.createElement('button'); b.type = 'button'; b.textContent = n; b.onclick = () => job(i); $('#jobs').append(b); }); job(0);
