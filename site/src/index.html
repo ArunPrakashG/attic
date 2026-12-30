@@ -26,7 +26,7 @@
 <a class="skip" href="#main">Skip to the text</a>
 <header class="wrap" id="top">
   <a class="mark" href="#top"><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><rect x="3" y="4" width="18" height="6.500" rx="2" fill="currentColor"/><rect x="3" y="13.500" width="18" height="6.500" rx="2" fill="none" stroke="currentColor" stroke-width="1.800" stroke-dasharray="3 2.400"/></svg>Attic</a>
-  <nav aria-label="Sections"><a href="#how">How it works</a><a href="#speed">Speed</a><a href="#compare">Compare</a><a href="#features">Features</a><a href="#cost">Cost</a><a href="#roadmap">Roadmap</a></nav>
+  <nav aria-label="Sections"><a href="#speed">Speed</a><a href="#how">How it works</a><a href="#compare">Compare</a><a href="#features">Features</a><a href="#cost">Cost</a><a href="#roadmap">Roadmap</a></nav>
   <button type="button" id="theme">Dark theme</button>
 </header>
 <main id="main">
@@ -66,55 +66,57 @@
   </div>
 </section>
 
-<section id="how" class="band"><div class="wrap">
-  <h2>What happens between your app and the cloud</h2>
-  <p class="lead">Four layers do the work. Three are on your PC. Time runs from left to right, and each line is one layer handing something to another.</p>
-  <div class="tabs" id="tabs" role="group" aria-label="Choose what to show"></div>
-  <div class="trace"><canvas id="trace" role="img" aria-label="Timeline of the four layers. The steps below say the same in words."></canvas></div>
-  <ol class="steps" id="steps"><li class="on"><b>1. Your app asks</b>It wants the beginning of a 512 MB video.</li><li><b>2. Attic checks your PC</b>The file list knows where every piece is. The cache doesn’t have this one yet.</li><li><b>3. The needed piece comes first</b>A piece is 128 KB. The first 1 MB is there after 0.2 seconds, so the video starts.</li><li><b>4. The next pieces come together</b>Many are fetched side by side. The whole file takes 26.5 seconds on a 158 Mbps line.</li></ol>
-  <div class="under"><p class="key"><span><i class="pc"></i>On your PC</span><span><i class="cl"></i>Over your connection</span></p><p>The drawing isn’t to scale. Times in the text were measured.</p><button type="button" id="play" class="btn ghost small">Pause</button></div>
-</div></section>
-
-<section id="speed" class="wrap">
-  <h2>The first open runs at the speed of your internet. The next one runs at the speed of your SSD.</h2>
-  <p class="lead">An uncached file has to be downloaded. Attic then keeps it in its cache on your SSD. This is a whole 512 MB file being read, shown at real speed.</p>
+<section id="speed" class="band"><div class="wrap">
+  <h2>Saving and reopening files is usually faster than on a hard disk</h2>
+  <p class="lead">That work happens on your SSD. A file that isn’t there yet is uncached and has to be downloaded first, so a large one takes longer the first time. Small files are packed together and can beat the disk even then.</p>
+  <div class="tabs" id="races" role="group" aria-label="Choose a job to race"></div>
   <div class="race" id="race">
-    <div data-s="26.5" data-c="cl"><b>Attic, uncached</b><div><i></i></div><output>26.5 s</output></div>
-    <div data-s="4.1" data-c="hd"><b>Hard disk</b><div><i></i></div><output>4.1 s</output></div>
-    <div data-s="0.4" data-c="pc"><b>Attic, cached</b><div><i></i></div><output>0.4 s</output></div>
-    <button type="button" id="again" class="btn ghost small">Run again</button>
+    <p id="racet" role="status">Read 10,000 small files, 32 at once</p>
+    <div class="lanes" id="lanes"><div data-s="0.5" data-c="pc"><b>Attic, cached</b><div><i style="width:6.5%"></i></div><output>0.5 s</output></div><div data-s="1.8" data-c="cl"><b>Attic, uncached</b><div><i style="width:22.5%"></i></div><output>1.8 s</output></div><div data-s="8" data-c="hd"><b>Hard disk</b><div><i style="width:100%"></i></div><output>8.0 s</output></div></div>
+    <p id="racen" class="mute">One download brings many small files, so Attic is ahead of the disk with nothing cached.</p>
+    <div class="rerun"><button type="button" id="again" class="btn ghost small">Run again</button><span class="mute">Shown at real speed. A shorter bar is faster.</span></div>
   </div>
+  <div class="scroll"><table><caption>Saving and working, in seconds</caption><thead><tr><th scope="col">Job</th><th scope="col">Attic</th><th scope="col">Hard disk</th></tr></thead><tbody>
+    <tr><th scope="row">100 saved changes in a database</th><td>1.1</td><td>8.8</td></tr>
+    <tr><th scope="row">Save a 1.2 GB film</th><td>1.3</td><td>8.6</td></tr>
+    <tr><th scope="row">Import 600 photos (2.5 GB)</th><td>4.4</td><td>23.2</td></tr>
+    <tr><th scope="row">Build the site of a web project for the first time</th><td>3.2</td><td>5.3</td></tr>
+    <tr><th scope="row">Install a web project’s packages</th><td>2.6</td><td>3.4</td></tr>
+    <tr><th scope="row">Unzip 11,755 files</th><td class="no">3.8</td><td>3.5</td></tr>
+    <tr><th scope="row">Copy 50 uncached photos</th><td class="no">18.6</td><td>4.9</td></tr>
+  </tbody></table></div>
+  <div class="scroll"><table><caption>Opening and using files, in seconds</caption><thead><tr><th scope="col">Job</th><th scope="col">Cached</th><th scope="col">Hard disk</th><th scope="col">Uncached</th></tr></thead><tbody>
+    <tr><th scope="row">Search 12,000 files for a word</th><td>0.5</td><td>60</td><td>4.4</td></tr>
+    <tr><th scope="row">200 lookups in a 400 MB database</th><td>0.1</td><td>1.8</td><td>29</td></tr>
+    <tr><th scope="row">Open a folder of photos (23 previews)</th><td>0.2</td><td>1.4</td><td>6.5</td></tr>
+    <tr><th scope="row">Look at 30 photos, 4 MB each</th><td>1.0</td><td>2.7</td><td>9.1</td></tr>
+    <tr><th scope="row">Jump to 8 places in a film</th><td>1.5</td><td>1.7</td><td>15.4</td></tr>
+    <tr><th scope="row">Start a 1.2 GB film</th><td class="no">0.6</td><td>0.5</td><td>2.0</td></tr>
+  </tbody></table></div>
+  <p class="note">Measured on 29 December 2026 on one PC with a 5 GB cache and Cloudflare R2, average of two turns. A save is done when the file is on your PC. The upload follows in the background, and took about two minutes for the photos. Lookups in a large uncached database are slow, because each one is a trip to your storage.</p>
   <div class="two">
     <div><h3>A bigger cache keeps more files fast</h3><p>If your SSD has room, give Attic more of it. When the cache is full, whatever you haven’t used for longest makes room. It’s still in your storage.</p></div>
     <div><label for="size">Cache size on this SSD <output id="sizeo">50 GB</output></label><input type="range" id="size" min="0" max="6" value="3"><p class="big" id="fits"></p></div>
   </div>
-  <div class="scroll"><table><caption>Opening and using files, in seconds</caption><thead><tr><th scope="col">Job</th><th scope="col">Uncached</th><th scope="col">Cached</th><th scope="col">Hard disk</th></tr></thead><tbody>
-    <tr><th scope="row">Open a folder of photos (23 previews)</th><td>6.5</td><td>0.2</td><td>1.4</td></tr>
-    <tr><th scope="row">Look at 30 photos, 4 MB each</th><td>9.1</td><td>1.0</td><td>2.7</td></tr>
-    <tr><th scope="row">Start a 1.2 GB film</th><td>2.0</td><td>0.6</td><td>0.5</td></tr>
-    <tr><th scope="row">Jump to 8 places in the film</th><td>15.4</td><td>1.5</td><td>1.7</td></tr>
-    <tr><th scope="row">Search 12,000 files for a word</th><td>4.4</td><td>0.5</td><td>60</td></tr>
-    <tr><th scope="row">200 lookups in a 400 MB database</th><td>29</td><td>0.1</td><td>1.8</td></tr>
-  </tbody></table></div>
-  <div class="scroll"><table class="work"><caption>Saving and working, in seconds</caption><thead><tr><th scope="col">Job</th><th scope="col">Attic</th><th scope="col">Hard disk</th></tr></thead><tbody>
-    <tr><th scope="row">Import 600 photos (2.5 GB)</th><td>4.4</td><td>23.2</td></tr>
-    <tr><th scope="row">Save a 1.2 GB film</th><td>1.3</td><td>8.6</td></tr>
-    <tr><th scope="row">Unzip 11,755 files</th><td>3.8</td><td>3.5</td></tr>
-    <tr><th scope="row">Install a web project’s packages</th><td>2.6</td><td>3.4</td></tr>
-    <tr><th scope="row">Build the site for the first time</th><td>3.2</td><td>5.3</td></tr>
-    <tr><th scope="row">100 saved changes in a database</th><td>1.1</td><td>8.8</td></tr>
-    <tr><th scope="row">Copy 50 uncached photos</th><td>18.6</td><td>4.9</td></tr>
-  </tbody></table></div>
-  <p class="note">Measured on 29 December 2026 on one PC with a 5 GB cache and Cloudflare R2, average of two turns. A save is done when the file is on your PC. The upload follows in the background, and took about two minutes for the photos. Lookups in a large uncached database are slow, because each one is a trip to your storage.</p>
-  <div class="scroll"><table><caption>Single tests, in seconds</caption><thead><tr><th scope="col">Job</th><th scope="col">Uncached</th><th scope="col">Cached</th><th scope="col">Hard disk</th></tr></thead><tbody>
-    <tr><th scope="row">Start a 512 MB file (first 1 MB)</th><td>0.21</td><td>0.01</td><td>0.05</td></tr>
-    <tr><th scope="row">Ten jumps inside a 512 MB file</th><td>0.99</td><td>0.02</td><td>0.14</td></tr>
-    <tr><th scope="row">10,000 small files, 32 at once</th><td>1.8</td><td>0.52</td><td>8.0</td></tr>
-    <tr><th scope="row">1,000 small files, one by one</th><td>1.5</td><td>1.04</td><td>1.4</td></tr>
-    <tr><th scope="row">List every folder of 10,000 files</th><td>0.23</td><td>0.26</td><td>0.11</td></tr>
+  <div class="scroll"><table><caption>Single tests, in seconds</caption><thead><tr><th scope="col">Job</th><th scope="col">Cached</th><th scope="col">Hard disk</th><th scope="col">Uncached</th></tr></thead><tbody>
+    <tr><th scope="row">10,000 small files, 32 at once</th><td>0.52</td><td>8.0</td><td>1.8</td></tr>
+    <tr><th scope="row">Read a whole 512 MB file</th><td>0.4</td><td>4.1</td><td>26.5</td></tr>
+    <tr><th scope="row">Ten jumps inside a 512 MB file</th><td>0.02</td><td>0.14</td><td>0.99</td></tr>
+    <tr><th scope="row">Start a 512 MB file (first 1 MB)</th><td>0.01</td><td>0.05</td><td>0.21</td></tr>
+    <tr><th scope="row">1,000 small files, one by one</th><td>1.04</td><td>1.4</td><td>1.5</td></tr>
+    <tr><th scope="row">List every folder of 10,000 files</th><td class="no">0.26</td><td>0.11</td><td>0.23</td></tr>
   </tbody></table></div>
   <p class="note">Measured on 28 December 2026 on one PC with a 158 Mbps line and Cloudflare R2, middle of three runs. Memory was cleared before each hard disk and cached test. Your connection and drives will give other numbers.</p>
-</section>
+</div></section>
+
+<section id="how"><div class="wrap">
+  <h2>What happens between your app and the cloud</h2>
+  <p class="lead">Four layers do the work. Three are on your PC. Time runs from left to right, and each line is one layer handing something to another.</p>
+  <div class="tabs" id="tabs" role="group" aria-label="Choose what to show"></div>
+  <div class="trace"><canvas id="trace" role="img" aria-label="Timeline of the four layers. The steps below say the same in words."></canvas></div>
+  <ol class="steps" id="steps"><li class="on"><b>1. Your app asks</b>It wants the beginning of a 512 MB video.</li><li><b>2. Attic checks your PC</b>The file list knows where every piece is. The cache doesn’t have this one yet.</li><li><b>3. The needed piece comes first</b>A piece is 128 KB. The first 1 MB is there after 0.2 seconds, so the video starts.</li><li><b>4. The next pieces come together</b>Many are fetched side by side. They come as fast as your line allows.</li></ol>
+  <div class="under"><p class="key"><span><i class="pc"></i>On your PC</span><span><i class="cl"></i>Over your connection</span></p><p>The drawing isn’t to scale. Times in the text were measured.</p><button type="button" id="play" class="btn ghost small">Pause</button></div>
+</div></section>
 
 <section id="compare" class="band"><div class="wrap">
   <h2>How it compares with the alternatives</h2>
