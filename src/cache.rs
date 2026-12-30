@@ -1003,7 +1003,10 @@ impl Cache {
     /// Fetches what someone who goes through a folder will read next: these blocks, or only some pieces of the first.
     pub fn ahead(self: &Arc<Self>, blocks: &[u32], head: Option<u16>) {
         match head {
-            Some(parts) => blocks.iter().take(1).for_each(|&b| if self.list.place(b).loc.clen > 0 { self.ask(b, parts) }),
+            Some(parts) => for &b in blocks.iter().take(1).filter(|&&b| self.list.place(b).loc.clen > 0) {
+                // A short block is stored as one piece, which only comes as a whole.
+                if self.need(b, 0, 1) == ALL { self.request(&[b], How::Sure) } else { self.ask(b, parts) }
+            },
             None => self.request(blocks, How::Sure),
         }
     }
@@ -1218,7 +1221,7 @@ impl Cache {
         }
         let cuts = place.cuts;
         let (from, to) = (span(l, &cuts, i).0, span(l, &cuts, end - 1).1);
-        if to > l.clen as usize {
+        if to > l.clen as usize || from >= to {
             return Ok(false);
         }
         let get = async {
