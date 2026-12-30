@@ -17,7 +17,7 @@ Attic looks like a folder. The files live in your own Cloudflare R2 or AWS S3 st
 - **Works offline** with what is on your PC. Changes are sent when you're back.
 
 > [!WARNING]
-> Attic is experimental. It has run on one PC so far. Expect bugs, and changes in how it stores files.
+> Attic is experimental. Expect bugs, and changes in how it stores files.
 >
 > It isn't a backup: a file you delete here is gone from your storage too. Keep another copy of anything you can't lose.
 
@@ -43,43 +43,47 @@ In the file manager Folio, the plugin in `folio/` shows the used space and the m
 
 ## How fast it is
 
-One PC with a 158 Mbps line, Cloudflare R2, and 5 GB of its SSD as the cache. Seconds, average of two turns:
-
-| Opening and using files | Not on the PC yet | On the PC | Hard disk |
-|---|---:|---:|---:|
-| Open a folder of photos (23 previews) | 6.5 | 0.2 | 1.4 |
-| Look at 30 photos, 4 MB each | 9.1 | 1.0 | 2.7 |
-| Start a 1.2 GB film | 2.0 | 0.6 | 0.5 |
-| Jump to 8 places in the film | 15.4 | 1.5 | 1.7 |
-| `git status` in a web project | 0.8 | 0.02 | 0.2 |
-| Search 12,000 files for a word | 4.4 | 0.5 | 60 |
-| 200 lookups in a 400 MB database | 29 | 0.1 | 1.8 |
-
-| Saving and working | Attic | Hard disk |
-|---|---:|---:|
-| Import 600 photos (2.5 GB) | 4.4 | 23.2 |
-| Save a 1.2 GB film | 1.3 | 8.6 |
-| Unzip 11,755 files | 3.8 | 3.5 |
-| Install a web project's packages | 2.6 | 3.4 |
-| Build the site for the first time | 3.2 | 5.3 |
-| 100 saved changes in a database | 1.1 | 8.8 |
-| Copy 50 photos that are not on the PC | 18.6 | 4.9 |
-
-Saving is done when the file is on the PC. The upload follows in the background: the 2.5 GB of photos took about two minutes. Lookups in a large database that isn't on the PC are the weak spot, because each one is a trip to the storage.
-
-The same machine against other tools that turn cloud storage into a folder, nothing cached, in seconds:
+Attic beside other open source tools that turn cloud storage into a folder. Same files, same PC, same 158 Mbps line and Cloudflare R2, nothing cached, in seconds:
 
 | Job | Attic | ZeroFS | JuiceFS | geesefs | rclone |
 |---|---:|---:|---:|---:|---:|
 | 1,000 small files, one by one | **1.5** | 2.5 | 95 | 98 | 106 |
 | 10,000 small files, 32 at once | **1.8** | 3.5 | 30 | 31 | 37 |
 | Ten jumps inside a 512 MB file | **0.99** | 2.2 | 3.1 | 2.9 | 15 |
-| A whole 512 MB file | 26.5 | 29.1 | 27.6 | 27.5 | 30.9 |
+| List every folder of 10,000 files | **0.23** | 1.07 | 1.02 | over 300 | 142 |
+| A whole 512 MB file | **26.5** | 29.1 | 27.6 | 27.5 | 30.9 |
 
-Attic was tuned on this PC and this line, so the gap may be smaller elsewhere. A whole large file is always limited by the connection. All numbers, with how they were measured, are in [bench/RESULTS.md](bench/RESULTS.md).
+A large file comes in at your full network speed, so a faster line makes that faster. Attic was tuned on this PC and this line, so the gap may be smaller elsewhere.
+
+Attic beside a 3.5" magnetic hard disk (7,200 rpm), with 5 GB of the PC's SSD as the cache, in seconds:
+
+| Saving and working | Attic | 3.5" hard disk |
+|---|---:|---:|
+| 100 saved changes in a database | **1.1** | 8.8 |
+| Save a 1.2 GB film | **1.3** | 8.6 |
+| Import 600 photos (2.5 GB) | **4.4** | 23.2 |
+| Build the site of a web project for the first time | **3.2** | 5.3 |
+| Install a web project's packages | **2.6** | 3.4 |
+| Unzip 11,755 files | 3.8 | 3.5 |
+| Copy 50 photos that are not on the PC | 18.6 | 4.9 |
+
+Saving is done when the file is on the PC. The upload follows in the background: the 2.5 GB of photos took about two minutes.
+
+| Opening and using files | On the PC (cached) | 3.5" hard disk | First time (uncached) |
+|---|---:|---:|---:|
+| Search 12,000 files for a word | **0.5** | 60 | 4.4 |
+| 200 lookups in a 400 MB database | **0.1** | 1.8 | 29 |
+| `git status` in a web project | **0.02** | 0.2 | 0.8 |
+| Open a folder of photos (23 previews) | **0.2** | 1.4 | 6.5 |
+| Look at 30 photos, 4 MB each | **1.0** | 2.7 | 9.1 |
+| Jump to 8 places in a film | **1.5** | 1.7 | 15.4 |
+| Start a 1.2 GB film | 0.6 | 0.5 | 2.0 |
+
+The last column depends on your network speed. Lookups in a large database are slow the first time, because each one is a trip to the storage. All numbers, with how they were measured, are in [bench/RESULTS.md](bench/RESULTS.md).
 
 ## Know this before you rely on it
 
+- **Experimental.** It has run on one PC so far.
 - **When a save is safe.** A file is on your SSD within about half a second of being closed, and at once when the program asks for it (`fsync`). It reaches your storage a few seconds later.
 - **One computer at a time.** Two computers must not use the same drive yet.
 - **No encryption of its own yet.** R2 and S3 encrypt what they keep, but they hold the key.
@@ -87,7 +91,7 @@ Attic was tuned on this PC and this line, so the gap may be smaller elsewhere. A
 - **Previews in Folio download the photos on the screen.** Folio reads the whole photo for each one, then keeps the preview.
 - **No extended attributes**, which some programs use for tags.
 
-Next come one drive on two computers, encryption before upload, and the Mac version. The code goes public once encryption is in.
+Next come one drive on two computers, encryption before upload, and the Mac version. The first release comes once encryption is in.
 
 ## How it works
 
