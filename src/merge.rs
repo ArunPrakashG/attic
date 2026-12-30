@@ -125,6 +125,10 @@ impl Work<'_> {
         let o = self.old[&id].clone();
         self.row(id, &Node { parent: dir, ..o.n }, name, &o.runs);
         o.blocks().into_iter().for_each(|b| self.keep(b, !o.n.is_large()));
+        if o.n.is_packed() && self.t.list.place(o.n.first).loc.clen > 0 {
+            // For the others this block can be empty by now, so they hear again where it is.
+            self.put.insert(o.n.first);
+        }
         self.kept.insert(id);
         self.redo.insert(id, WROTE | MOVED | SET);
     }

@@ -372,6 +372,7 @@ impl Filesystem for Attic {
                 break;
             }
         }
+        drop(l); // before the reply: the program may close the folder right after it, and that frees the listing
         reply.ok();
     }
     fn readdir(&self, _r: &Request, ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
@@ -387,6 +388,7 @@ impl Filesystem for Attic {
                 break;
             }
         }
+        drop(l); // before the reply: the program may close the folder right after it, and that frees the listing
         reply.ok();
     }
     fn create(&self, _r: &Request, parent: INodeNo, name: &OsStr, mode: Mode, umask: Mode, _f: OpenFlags, _k: bool, _o: Owner, _s: &[SecurityContext<'_>], reply: ReplyCreate) {
