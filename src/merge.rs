@@ -277,6 +277,7 @@ impl Drive {
         })?;
 
         // From here on, nothing changes on this computer until it is done.
+        let _still = self.cache.hold_still();
         let mut bufs = self.bufs.lock().unwrap();
         for id in bufs.keys().copied().collect::<Vec<u32>>() {
             self.settle_in(&mut bufs, id).map_err(Error::from_raw_os_error)?;
@@ -328,10 +329,10 @@ impl Drive {
         }
         // The logs only have the places that changed.
         needs.extend(back.iter().filter(|x| !found.contains_key(x) && last(**x).is_some_and(|n| !n.is_dir() && !n.is_link() && n.size > 0)));
-        // Both computers wrote it. Of a large file, blocks from here can be in the bucket already, and then the list does
-        // not know any more what was there before.
+        // Both computers wrote it. Of a large file, blocks from here can be in the bucket already, or the file was emptied
+        // here, and then the list does not know any more what was there before.
         let both: HashSet<u32> = theirs.iter().filter(|(id, c)| c.did & WROTE != 0 && !matches!(c.node, Some(None)) && seen(**id) && did.get(id).is_some_and(|w| w & WROTE != 0)).map(|x| *x.0).collect();
-        let large: Vec<u32> = both.iter().copied().filter(|&id| t.get(id).is_some_and(|n| n.is_large())).collect();
+        let large: Vec<u32> = both.iter().copied().filter(|&id| [t.get(id), last(id)].iter().flatten().any(|n| n.is_large())).collect();
         needs.extend(large.iter().filter(|x| !found.contains_key(x)));
         if !needs.is_empty() {
             return Ok(Merged::Needs(needs));

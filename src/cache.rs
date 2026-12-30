@@ -842,7 +842,7 @@ impl Cache {
             if self.shown.lock().unwrap().contains(&first) {
                 // A program can have it mapped, and keeps what it has.
                 let runs = self.list.runs(first);
-                self.renew(first, &f, runs.iter().flat_map(|r| (0..r.count).filter(|i| self.present(r.b0 + i)).map(|i| r.k0 + i)))?;
+                self.renew(first, &f, runs.iter().flat_map(|r| (0..r.count).filter(|i| !self.nothing(r.b0 + i)).map(|i| r.k0 + i)))?;
                 self.shown.lock().unwrap().remove(&first);
             } else {
                 gone.iter().for_each(|&k| punch(&f, k as u64 * BLOCK, BLOCK));
@@ -1531,6 +1531,20 @@ impl Cache {
                 me.leave_room();
             });
         }
+    }
+    /// No room is made as long as this is kept. What is being dropped counts as on its way, and that must not be mixed up
+    /// with a block that was changed elsewhere and is asked for again. Nothing may be locked by the caller yet.
+    pub fn hold_still(&self) -> impl Drop + '_ {
+        struct Still<'a>(&'a AtomicBool);
+        impl Drop for Still<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Release);
+            }
+        }
+        while self.evicting.swap(true, AcqRel) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Still(&self.evicting)
     }
     fn blocks_of(&self, first: u32) -> Vec<u32> {
         self.list.runs(first).iter().flat_map(|r| r.b0..r.b0 + r.count).collect()
