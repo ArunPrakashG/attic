@@ -39,6 +39,11 @@ type Found = HashMap<u32, Option<(Node, Vec<u8>)>>;
 pub struct With {
     /// This computer's name for people.
     pub computer: String,
+    /// Folders that others made or brought back, and how often that was. The kernel calls a folder dead for as long as a
+    /// program is in it after it was deleted here, so when it is back, the kernel has to take it for another one.
+    pub again: Mutex<HashMap<u32, u64>>,
+    /// How often changes of others were fitted in.
+    pub merges: AtomicU64,
     /// Has the kernel forget something.
     pub kernel: OnceLock<Box<dyn Fn(&Tell) + Send + Sync>>,
     /// There is something new from another computer, so uploads come to an end soon.
@@ -500,14 +505,15 @@ impl Drive {
             }
         }
 
-        // The content that is here. What was sent from here counts, unless they wrote that file: elsewhere the block was
-        // only stored anew.
+        // The content that is here. What was sent from here counts, unless they wrote that file, or it was deleted here and
+        // comes back as they have it: elsewhere the block was only stored anew. A packed block that was emptied here stays
+        // as they have it, because one of its files can have come back.
         let mut gone: HashSet<u32> = HashSet::new();
         let mut owners: HashMap<u32, bool> = HashMap::new();
         for b in w.places.iter().copied().collect::<Vec<_>>() {
             let key = list.place(b).key;
-            let written = ![DEAD_KEY, PACKED].contains(&key) && *owners.entry(key).or_insert_with(|| list.owner(key - 1).is_some_and(|id| !w.kept.contains(&id) && theirs.get(&id).is_some_and(|c| c.did & WROTE != 0)));
-            if w.mine.contains(&b) && !written && key != DEAD_KEY && (key != PACKED || list.place(b).loc.clen > 0) {
+            let written = ![DEAD_KEY, PACKED].contains(&key) && *owners.entry(key).or_insert_with(|| list.owner(key - 1).is_some_and(|id| !w.kept.contains(&id) && (back.contains(&id) || theirs.get(&id).is_some_and(|c| c.did & WROTE != 0))));
+            if w.mine.contains(&b) && !written && key != DEAD_KEY && (key != PACKED || list.place(b).loc.clen > 0 && w.was[&b].0.clen > 0) {
                 w.keep(b, key == PACKED);
             }
             let changed = written || key == PACKED && list.place(b).loc.rlen != w.was[&b].0.rlen && self.cache.at(b).dirty.load(Acquire) == CLEAN;
@@ -543,6 +549,11 @@ impl Drive {
         };
         w.old.iter().for_each(|(&id, o)| tell(id, &o.n, &o.name));
         ids.iter().chain(&back).chain(w.redo.keys()).for_each(|&id| if let Some((n, name)) = t.row(id) { tell(id, &n, &name) });
+        let new: HashSet<u32> = ids.iter().chain(&back).copied().filter(|&id| w.old.get(&id).is_none_or(|o| o.n.parent == NONE) && t.is_dir(id)).collect();
+        if !new.is_empty() {
+            let mut again = self.with.again.lock().unwrap();
+            new.into_iter().for_each(|id| *again.entry(id).or_default() += 1);
+        }
 
         // One step in the journal: what is theirs, and what of ours has to go out after it.
         {
@@ -555,6 +566,7 @@ impl Drive {
             m.blocks.extend(&w.put);
             m.seq = seq;
             m.edits += 1;
+            self.with.merges.fetch_add(1, Relaxed);
             Rec::Theirs(false).put(&mut v);
             gone.iter().for_each(|&b| Rec::Gone(b).put(&mut v));
             w.redo.keys().for_each(|&id| t.put_change(&mut v, id, m.nodes[&id]));

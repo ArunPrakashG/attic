@@ -60,6 +60,11 @@ def view(root):
             p = os.path.join(d, n)
             r = os.path.relpath(p, root)
             s = os.lstat(p)
+            if s.st_size and not stat.S_ISDIR(s.st_mode):
+                try:
+                    os.readlink(p) if stat.S_ISLNK(s.st_mode) else open(p, "rb").read()
+                except OSError as x:
+                    fail(f"{time.strftime('%T')} cannot read {p}, #{s.st_ino - 1}, {s.st_size} bytes: {x}")
             if stat.S_ISLNK(s.st_mode):
                 out[r] = ("link", os.readlink(p))
             elif stat.S_ISDIR(s.st_mode):
@@ -163,12 +168,17 @@ def same(cs, when):
     while True:
         said = [c.sync() for c in cs]
         time.sleep(1.2)
-        a, b = view(cs[0].root), view(cs[1].root)
+        try:
+            a, b = view(cs[0].root), view(cs[1].root)
+        except FileNotFoundError as x:
+            if time.time() - t > 60:
+                fail(f"{when}: a file is listed but not there: {x}")
+            continue  # a change from the other one arrived during the look
         if a == b:
             return a, time.time() - t
         if time.time() - t > 60:
             diff = [(k, a.get(k), b.get(k)) for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)]
-            fail(f"{when}: {len(diff)} of {len(a)} differ: {diff[:6]}\n{said}")
+            fail(f"{when}: {len(diff)} of {len(a)} differ: {diff[:6]}\n{said}\n{bad[-3:]}")
 
 
 cs = [Computer(0), Computer(1)]
@@ -176,7 +186,35 @@ for c in cs:
     c.own = {}
     c.up()
 rnd = random.Random(SEED)
-now, _ = same(cs, "at the start")
+same(cs, "at the start")
+for by in cs[::-1]:
+    # A folder that changes after a program opened it and before the program reads it.
+    late = os.scandir(cs[0].root)
+    open(f"{by.root}/late-{by.name}", "w").close()
+    for _ in range(100):
+        if os.path.exists(f"{cs[0].root}/late-{by.name}"):
+            break
+        by.sync()
+        time.sleep(0.2)
+    os.stat(cs[0].root)
+    list(late)
+    late.close()
+    time.sleep(0.2)
+    if f"late-{by.name}" not in os.listdir(cs[0].root):
+        fail(f"a file that {by.name} made while a folder was open is not listed")
+# A folder that is deleted here with a program still in it, and comes back because the other one put a file there.
+os.mkdir(f"{cs[0].root}/back")
+same(cs, "with a new folder")
+[c.mode("nolog") for c in cs]
+inside = os.open(f"{cs[0].root}/back", os.O_RDONLY)
+os.rmdir(f"{cs[0].root}/back")
+open(f"{cs[1].root}/back/file", "w").close()
+time.sleep(1)
+[c.mode("ok") for c in cs]
+now, _ = same(cs, "after a folder came back")
+os.close(inside)
+if "back/file" not in now:
+    fail("the folder that came back is empty")
 conflicts = 0
 for r in range(ROUNDS):
     kind = ["apart", "apart", "together", "apart and killed", "reply lost", "new computer"][r % 6]

@@ -557,16 +557,30 @@ impl Drive {
     }
     /// Fetches a stretch of a file.
     pub async fn bring(&self, id: u32, off: u64, len: usize) -> Res<()> {
-        let want: Vec<(u32, u32, u32)> = {
+        self.bring_all(|| {
             let t = self.tree.read().unwrap();
             let n = t.get(id).ok_or(libc::ENOENT)?;
             let len = (len as u64).min(n.size.saturating_sub(off)) as usize;
-            if len == 0 {
+            Ok(if len == 0 { vec![] } else { Self::pieces(&t, &n, off, len).into_iter().filter(|x| x.0 != NONE).map(|(b, at, l)| (b, at, at + l as u32)).collect() })
+        }).await
+    }
+    /// Fetches what a file needs. When it is somewhere else by the time that fails, because another computer packed it
+    /// anew or changed it, that was no error, and the new place is asked.
+    async fn bring_all(&self, wanted: impl Fn() -> Res<Vec<(u32, u32, u32)>>) -> Res<()> {
+        let places = |want: &[(u32, u32, u32)]| want.iter().map(|x| self.cache.list.place(x.0).loc).collect::<Vec<_>>();
+        let mut want = wanted()?;
+        for _ in 0..20 {
+            let was = places(&want);
+            if self.cache.ensure(&want).await {
                 return Ok(());
             }
-            Self::pieces(&t, &n, off, len).into_iter().filter(|x| x.0 != NONE).map(|(b, at, l)| (b, at, at + l as u32)).collect()
-        };
-        if self.cache.ensure(&want).await { Ok(()) } else { Err(libc::EIO) }
+            let now = wanted()?;
+            if now == want && places(&now) == was {
+                break;
+            }
+            want = now;
+        }
+        Err(libc::EIO)
     }
     pub async fn read_wait(&self, id: u32, off: u64, len: usize) -> Res<Vec<u8>> {
         for _ in 0..20 {
@@ -723,13 +737,12 @@ impl Drive {
             }
         }
         // A block must be here completely before a part of it can change.
-        let want: Vec<(u32, u32, u32)> = {
+        self.bring_all(|| {
             let t = self.tree.read().unwrap();
             let n = t.get(id).ok_or(libc::ENOENT)?;
             let (off, len) = if n.is_large() { (off, len) } else { (0, n.size as usize) };
-            Self::pieces(&t, &n, off, len).into_iter().filter(|x| x.0 != NONE && x.2 > 0).map(|x| (x.0, 0, WHOLE)).collect()
-        };
-        if self.cache.ensure(&want).await { Ok(()) } else { Err(libc::EIO) }
+            Ok(Self::pieces(&t, &n, off, len).into_iter().filter(|x| x.0 != NONE && x.2 > 0).map(|x| (x.0, 0, WHOLE)).collect())
+        }).await
     }
 
     /// Adds a finished small file to the open packed block.
@@ -964,14 +977,13 @@ impl Drive {
         self.log(t, &[(id, 0)]);
         (id, was)
     }
-    /// The entries of a folder, for reading it part by part. walked() must follow.
-    pub fn walk(&self, dir: u32) -> Res<Vec<u32>> {
-        let t = self.tree.read().unwrap();
-        if !t.is_dir(dir) {
+    /// Before a folder is read part by part. walked() must follow.
+    pub fn walk(&self, dir: u32) -> Res<()> {
+        if !self.tree.read().unwrap().is_dir(dir) {
             return Err(libc::ENOENT);
         }
         self.walks.lock().unwrap().0 += 1;
-        Ok(t.list.kids(dir))
+        Ok(())
     }
     pub fn walked(&self) {
         let mut w = self.walks.lock().unwrap();
@@ -1636,7 +1648,10 @@ impl Drive {
             let (held, rest): (Done, Done) = m.nodes.iter().partition(|x| unsent(x.0));
             nodes = rest.into_iter().collect::<Vec<_>>();
             nodes.sort_unstable(); // the order of the list on the disk
-            if nodes.is_empty() && m.blocks.is_empty() {
+            // A place that was emptied waits for the files that moved out of it. Until their new place is known, the bucket
+            // must not forget the old one.
+            let (stay, blocks): (Vec<u32>, Vec<u32>) = m.blocks.iter().partition(|&&b| !held.is_empty() && t.list.place(b).loc.clen == 0);
+            if nodes.is_empty() && blocks.is_empty() {
                 self.last_commit.store(self.cache.seconds(), Relaxed); // the next look can wait
                 return Ok(false);
             }
@@ -1647,12 +1662,16 @@ impl Drive {
             m.new_segs.iter().for_each(|&s| Rec::Seg(s, t.list.seg_size(s)).put(&mut v));
             // Some blocks of a file that is still being sent are in the bucket already, and count from now on.
             held.iter().filter(|x| x.1 & WROTE != 0 && t.get(*x.0).is_some_and(|n| n.is_large())).for_each(|x| Rec::Did(*x.0, WROTE).put(&mut v));
-            nodes.iter().for_each(|&(id, what)| t.put_change(&mut v, id, what));
-            m.blocks.iter().for_each(|&b| self.cache.put_place(b, &mut v));
+            for &(id, what) in &nodes {
+                // Deleted, but a program here has it open still. For everyone else it is gone.
+                if t.get(id).is_some_and(|n| n.parent == NONE) { Rec::Dead(id).put(&mut v) } else { t.put_change(&mut v, id, what) }
+            }
+            blocks.iter().for_each(|&b| self.cache.put_place(b, &mut v));
             m.nodes = held.clone(); // still to be sent, also when the drive stops while this one is on its way
-            m.going = (nodes.clone(), m.blocks.drain().collect(), m.new_segs.drain().collect());
+            m.blocks = stay.iter().copied().collect();
+            m.going = (nodes.clone(), blocks, m.new_segs.drain().collect());
             self.journal.add(|v| Rec::Cut.put(v));
-            (raw, late) = (v, held);
+            (raw, late) = (v, (held, stay));
         }
         let r = self.send_log(seq, &raw).await;
         let t = self.tree.read().unwrap();
@@ -1676,7 +1695,8 @@ impl Drive {
         self.journal.add(|v| {
             Rec::Sent.put(v);
             Rec::Count { drive, seq, seg: self.segs.next(), block: self.cache.list.next.load(Acquire) }.put(v);
-            late.iter().for_each(|(&id, &what)| t.put_change(v, id, what));
+            late.0.iter().for_each(|(&id, &what)| t.put_change(v, id, what));
+            late.1.iter().for_each(|&b| self.cache.put_place(b, v));
         });
         Ok(true)
     }

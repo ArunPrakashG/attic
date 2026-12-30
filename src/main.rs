@@ -40,6 +40,9 @@ struct Opened {
     backing: Option<Arc<BackingId>>,
 }
 
+/// The entries of an open folder, and how often changes of other computers had been fitted in when it was read.
+type Listing = std::sync::Mutex<Option<(Vec<u32>, u64)>>;
+
 struct Attic {
     d: Arc<Drive>,
     rt: tokio::runtime::Handle,
@@ -141,8 +144,24 @@ impl Attic {
             perm: n.mode & 0o7777, uid, gid, rdev: 0, blksize: 1 << 17, flags: 0,
         }
     }
+    /// The entries of an open folder as they were when the reading began, so that deleting files on the way skips nothing.
+    /// Not as they were at the open: the kernel keeps a listing, and takes it for one from the start of the reading.
+    fn listing<'a>(&self, l: &'a mut Option<(Vec<u32>, u64)>, t: &Tree, dir: u32, offset: u64) -> &'a [u32] {
+        if offset == 0 || l.is_none() {
+            #[cfg_attr(target_os = "linux", expect(unused_mut))]
+            let mut kids = t.list.kids(dir);
+            #[cfg(target_os = "macos")]
+            kids.sort_unstable(); // see readdir
+            *l = Some((kids, self.d.with.merges.load(Relaxed)));
+        }
+        &l.as_ref().unwrap().0
+    }
+    fn generation(&self, i: u32, n: &Node) -> Generation {
+        Generation(if n.is_dir() { self.d.with.again.lock().unwrap().get(&i).copied().unwrap_or(0) } else { 0 })
+    }
     fn found(&self, t: &Tree, i: u32) -> (FileAttr, Generation) {
-        (self.attr(i, &t.get(i).unwrap_or_default()), Generation(0))
+        let n = t.get(i).unwrap_or_default();
+        (self.attr(i, &n), self.generation(i, &n))
     }
     fn entry(&self, r: Result<u32, i32>, reply: ReplyEntry) {
         match r {
@@ -316,27 +335,27 @@ impl Filesystem for Attic {
         Self::empty(self.d.rename(id(parent), &self.name(parent, name), id(to), &self.name(to, new), keep, swap), reply);
     }
     fn opendir(&self, _r: &Request, ino: INodeNo, _f: OpenFlags, reply: ReplyOpen) {
-        // The listing as it is now, so that deleting files while going through a folder skips nothing.
         match self.d.walk(id(ino)) {
-            #[cfg_attr(target_os = "linux", expect(unused_mut))]
-            Ok(mut kids) => {
-                #[cfg(target_os = "macos")]
-                kids.sort_unstable(); // see readdir
-                reply.opened(FileHandle(Box::into_raw(Box::new(kids)) as u64), FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE)
-            }
+            Ok(()) => reply.opened(FileHandle(Box::into_raw(Box::new(Listing::default())) as u64), FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE),
             Err(x) => reply.error(no(x)),
         }
     }
-    fn releasedir(&self, _r: &Request, _i: INodeNo, fh: FileHandle, _f: OpenFlags, reply: ReplyEmpty) {
+    fn releasedir(&self, _r: &Request, ino: INodeNo, fh: FileHandle, _f: OpenFlags, reply: ReplyEmpty) {
         // Made by into_raw in opendir, and released exactly once.
-        drop(unsafe { Box::from_raw(fh.0 as *mut Vec<u32>) });
+        let l = unsafe { Box::from_raw(fh.0 as *mut Listing) };
         self.d.walked();
+        if l.into_inner().unwrap().is_some_and(|(_, merges)| merges != self.d.with.merges.load(Relaxed)) {
+            // The kernel may have kept this listing after it was told to forget the folder.
+            let d = self.d.clone();
+            self.rt.spawn_blocking(move || if let Some(f) = d.with.kernel.get() { f(&Tell::File(id(ino))) });
+        }
         reply.ok();
     }
     fn readdirplus(&self, _r: &Request, ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectoryPlus) {
         let i = id(ino);
-        let kids = unsafe { &*(fh.0 as *const Vec<u32>) };
         let t = self.d.tree.read().unwrap();
+        let mut l = unsafe { &*(fh.0 as *const Listing) }.lock().unwrap();
+        let kids = self.listing(&mut l, &t, i, offset);
         for k in offset..kids.len() as u64 + 2 {
             let (id, n, name) = match k {
                 0 => (i, t.get(i).unwrap_or_default(), b".".to_vec()),
@@ -349,15 +368,16 @@ impl Filesystem for Attic {
                     None => continue, // gone since the folder was opened
                 }
             };
-            if reply.add(k + 1, OsStr::from_bytes(&name), &FOREVER, &self.attr(id, &n), Generation(0)) {
+            if reply.add(k + 1, OsStr::from_bytes(&name), &FOREVER, &self.attr(id, &n), self.generation(id, &n)) {
                 break;
             }
         }
         reply.ok();
     }
     fn readdir(&self, _r: &Request, ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
-        let kids = unsafe { &*(fh.0 as *const Vec<u32>) };
         let t = self.d.tree.read().unwrap();
+        let mut l = unsafe { &*(fh.0 as *const Listing) }.lock().unwrap();
+        let kids = self.listing(&mut l, &t, id(ino), offset);
         // macOS may read on through another opendir, so there a place in the listing is an entry's number, which means the same in each.
         let mac = cfg!(target_os = "macos");
         let from = if mac { kids.partition_point(|&e| (e as u64) < offset) as u64 } else { offset };
