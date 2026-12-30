@@ -93,7 +93,7 @@ The last column depends on your network speed. Lookups in a large database are s
 - **Previews in Folio download the photos on the screen.** Folio reads the whole photo for each one, then keeps the preview.
 - **No extended attributes**, which some programs use for tags.
 
-Next come one drive on two computers, encryption before upload, and the Mac version. Attic stays experimental until encryption is in.
+Next come one drive on two computers, encryption before upload, and a Mac version that is ready for real files. Attic stays experimental until encryption is in.
 
 ## macOS
 
