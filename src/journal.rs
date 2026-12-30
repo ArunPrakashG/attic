@@ -9,6 +9,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 
+/// How far a sync has to go before it is done.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Safe {
+    /// It survives a power cut.
+    Fully,
+    /// A power cut may take the last second, but never something older than what it leaves. The same as Fully on Linux.
+    InOrder,
+}
+
 pub struct Journal {
     dir: PathBuf,
     /// Each commit of the list starts a new journal, with the next number.
@@ -21,6 +30,8 @@ pub struct Journal {
     /// written meanwhile.
     syncing: Mutex<()>,
     unsynced: AtomicBool,
+    /// Handed to the disk in the right order, but it may still be on its way there.
+    under_way: AtomicBool,
     /// Bytes in the file, and how many of them are not content.
     pub size: AtomicU64,
     pub notes: AtomicU64,
@@ -28,7 +39,7 @@ pub struct Journal {
 
 fn boot() -> u128 {
     // The variable lets a test pretend that the PC was restarted.
-    let id = std::env::var("ATTIC_BOOT").or_else(|_| fs::read_to_string("/proc/sys/kernel/random/boot_id")).unwrap_or_default();
+    let id = std::env::var("ATTIC_BOOT").unwrap_or_else(|_| crate::os::boot());
     u128::from_str_radix(&id.trim().replace('-', ""), 16).unwrap_or(0)
 }
 
@@ -105,7 +116,7 @@ impl Journal {
         // Number 0 is only written to until the list has its first commit.
         let file = OpenOptions::new().write(true).create(n == 0).truncate(false).open(path(dir, n))?;
         let len = file.metadata()?.len();
-        Ok(Journal { file: Mutex::new(Some(Out { file: file.into(), len })), syncing: Default::default(), number: n.into(), dir: dir.into(), buf: Default::default(), unsynced: false.into(), size: 0.into(), notes: 0.into() })
+        Ok(Journal { file: Mutex::new(Some(Out { file: file.into(), len })), syncing: Default::default(), number: n.into(), dir: dir.into(), buf: Default::default(), unsynced: false.into(), under_way: false.into(), size: 0.into(), notes: 0.into() })
     }
     pub fn begin(&self) {
         self.add(|v| Rec::Boot(boot()).put(v));
@@ -145,14 +156,14 @@ impl Journal {
 
     /// Makes everything up to now survive a power cut. content either puts all content on the disk and
     /// returns None, or returns what changed as records for the journal. more: there is content to sync.
-    pub fn sync(&self, more: bool, content: impl FnOnce() -> io::Result<Option<Vec<u8>>>) -> io::Result<()> {
+    pub fn sync(&self, more: bool, how: Safe, content: impl FnOnce() -> io::Result<Option<Vec<u8>>>) -> io::Result<()> {
         self.write_out()?; // also when somebody else is syncing, and that takes long
         let _one = self.syncing.lock().unwrap();
         // The mark at the end speaks of the records up to here. Those that follow may be about newer content.
         let upto = {
             let mut f = self.file.lock().unwrap();
             self.write_to(&mut f)?;
-            if !more && !self.unsynced.load(Acquire) {
+            if !more && !self.unsynced.load(Acquire) && (how == Safe::InOrder || !self.under_way.load(Acquire)) {
                 return Ok(());
             }
             self.unsynced.store(false, Release);
@@ -169,12 +180,21 @@ impl Journal {
                 f.file.clone()
             };
             self.size.fetch_add(v.len() as u64, Relaxed);
+            if how == Safe::InOrder && crate::os::sync_in_order(&file)? {
+                self.under_way.store(true, Release);
+                return Ok(());
+            }
+            self.under_way.store(false, Release);
             file.sync_data()
         });
         if r.is_err() {
             self.unsynced.store(true, Release);
         }
         r
+    }
+    /// Waits until everything that was handed to the disk in order is there.
+    pub fn arrive(&self) -> io::Result<()> {
+        if self.under_way.load(Acquire) { self.sync(false, Safe::Fully, || Ok(None)) } else { Ok(()) }
     }
 
     /// Starts the next journal with these records, and has the list commit everything before it. The caller

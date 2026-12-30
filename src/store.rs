@@ -209,6 +209,14 @@ impl Store {
     pub async fn get(&self, key: &str) -> io::Result<Bytes> {
         self.get_tagged(key).await.map(|x| x.0)
     }
+    pub async fn exists(&self, key: &str) -> io::Result<bool> {
+        self.gets.fetch_add(1, Relaxed);
+        let r = self.sign("GET", key, Some("bytes=0-0"), self.http.get(format!("{}/{key}", self.base))).send().await.map_err(e)?;
+        if r.status().as_u16() == 404 {
+            return Ok(false);
+        }
+        r.error_for_status().map(|_| true).map_err(e)
+    }
     /// The same, and the tag of this version, for replace().
     pub async fn get_tagged(&self, key: &str) -> io::Result<(Bytes, String)> {
         self.gets.fetch_add(1, Relaxed);

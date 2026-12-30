@@ -93,7 +93,23 @@ The last column depends on your network speed. Lookups in a large database are s
 - **Previews in Folio download the photos on the screen.** Folio reads the whole photo for each one, then keeps the preview.
 - **No extended attributes**, which some programs use for tags.
 
-Next come one drive on two computers, encryption before upload, and the Mac version. Attic stays experimental until encryption is in.
+Next come one drive on two computers, encryption before upload, and a Mac version that is ready for real files. Attic stays experimental until encryption is in.
+
+## macOS
+
+An experiment so far, not for real files. `install.sh` is for Linux only.
+
+    cargo build --release --features nfs
+    attic mount <bucket url> <mount point> <cache folder> <cache MB>
+    attic unmount <cache folder>
+
+- With `nfs` nothing has to be installed: macOS mounts the drive with its own NFS client, over a socket that only this user can reach. Without it, macFUSE 5.5 or newer is needed.
+- Take the drive away with `attic unmount`. After an eject in the Finder or a plain `umount`, macOS may keep that program waiting for about five minutes. Nothing is lost by it.
+- Copying many small files takes about 8 ms for each, most of it for the attributes that macOS adds.
+- A power cut can take the last second of what was saved, as on the Mac's own disk.
+- When Attic is killed while programs write, macOS can get stuck taking the mount away. Only a restart of the Mac clears that. What was synced is still there afterwards.
+- Attributes that macOS adds to files are kept as `._name` files, which also show on Linux. The ones that only note which program made a file are dropped. A file with a resource fork cannot be copied onto the drive whole.
+- Keep the cache folder out of Time Machine with `tmutil addexclusion <cache folder>`, because its files look far larger than they are. Do not put it in `~/Library/Caches`: programs that clean up empty that, and it holds changes that were not sent yet.
 
 ## How it works
 
@@ -109,7 +125,7 @@ The cache takes at most the size you give it, counted as the disk stores it: whe
 - `cache.rs`: what a program waits for is asked for alone, as pieces. Whole blocks and their neighbours follow as a guess: freely for one program that waits for one read at a time, sparingly when many reads wait at once, and further ahead only after most of the block before was read. The order in which files were first used is remembered and fetched ahead next time. A late request is asked twice.
 - `journal.rs`: every change goes into a journal on this PC first. The bucket gets data segments (`seg/`), then one log object (`log/`) that makes them part of the drive, and now and then a new listing: `index` names the parts in `list/`, and only parts with changes are written again. When a segment holds mostly deleted content, what is left of it moves to a new one.
 - `lock.rs`: the locks. Built with `--features lockcheck`, the program stops as soon as two threads take locks in an order that could ever make them wait for each other.
-- `store.rs`: S3 requests and signatures. `main.rs`: the FUSE layer and the commands.
+- `store.rs`: S3 requests and signatures. `main.rs`: the FUSE layer and the commands. `os.rs`: what Linux and macOS do differently.
 
 `list=<MB>` after the cache size of `attic mount` changes the memory for the list; 16 is enough for a million files, a little slower.
 

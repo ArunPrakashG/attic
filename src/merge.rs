@@ -4,6 +4,8 @@
 //! when both changed the content of a file, both versions stay.
 use super::*;
 use std::collections::hash_map::Entry;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicI64, AtomicU64};
 
 /// Something the kernel remembers that is out of date: a name in a folder, or a file with its content.
 #[derive(PartialEq, Eq, Hash)]
@@ -31,6 +33,31 @@ impl Old {
 }
 /// Files that were looked up in the bucket, as records with all that belongs to them. None: not there either.
 type Found = HashMap<u32, Option<(Node, Vec<u8>)>>;
+
+/// What this computer knows about others that use the same drive.
+#[derive(Default)]
+pub struct With {
+    /// This computer's name for people.
+    pub computer: String,
+    /// Has the kernel forget something.
+    pub kernel: OnceLock<Box<dyn Fn(&Tell) + Send + Sync>>,
+    /// There is something new from another computer, so uploads come to an end soon.
+    pub behind: AtomicBool,
+    /// When somebody else was last known to use this drive, and when that was last looked up. 0: never.
+    pub crowd: AtomicU32,
+    pub(super) asked: AtomicU32,
+    /// When this computer was last in use, and the count of what it did then.
+    pub(super) used: AtomicU32,
+    pub(super) busy: AtomicU64,
+    /// The last note in the bucket: when, and which log it speaks of.
+    pub(super) noted: AtomicI64,
+    pub(super) noted_seq: AtomicU32,
+    /// When it was last certain that no log is missing.
+    pub checked: AtomicI64,
+    /// Objects without anything in use, and the last log when that was found. And when to look at them again.
+    pub dying: Mutex<HashMap<u32, u32>>,
+    pub look_again: AtomicU32,
+}
 
 enum Merged {
     Done(Vec<Tell>, HashSet<u32>),
@@ -159,8 +186,13 @@ impl Work<'_> {
         while let Some(id) = look.pop() {
             let Some(other) = self.t.list.twice(id) else { continue };
             // One that the logs put there and that was not moved here is theirs.
-            let from_here = |w: &Self, x: u32| w.ours(x) && (!theirs.contains_key(&x) || w.redo.get(&x).is_some_and(|w| w & MOVED != 0));
-            let (stays, goes) = if from_here(self, other) || !from_here(self, id) { (id, other) } else { (other, id) };
+            let from_here = |x: u32| self.ours(x) && (!theirs.contains_key(&x) || self.redo.get(&x).is_some_and(|w| w & MOVED != 0));
+            let (stays, goes) = match (from_here(id), from_here(other)) {
+                (_, true) => (id, other),
+                (true, false) => (other, id),
+                // One of them has a new name already, which comes when its content is sent.
+                (false, false) => continue,
+            };
             let Some((n, name)) = self.t.row(goes) else { continue };
             if n.is_dir() && self.t.is_dir(stays) {
                 for kid in self.t.list.kids(goes) {
@@ -207,7 +239,7 @@ impl Drive {
         let (stem, end) = name.split_at(dot);
         for n in 1.. {
             let more = if n > 1 { format!(", {n}") } else { String::new() };
-            let from = format!(" (from {}, {}{more})", self.computer, today());
+            let from = format!(" (from {}, {}{more})", self.with.computer, today());
             let mut keep = stem.len().min(255usize.saturating_sub(from.len() + end.len()));
             while keep < stem.len() && keep > 0 && stem[keep] & 0xc0 == 0x80 {
                 keep -= 1; // not in the middle of a letter
@@ -225,10 +257,21 @@ impl Drive {
     fn merge(&self, seq: u32, raw: &[u8], found: &Found) -> io::Result<Merged> {
         let mut theirs: HashMap<u32, Change> = HashMap::new();
         let mut places: HashSet<u32> = HashSet::new();
+        // A file without a word on what was done to it counts as changed in every way.
+        let mut plain = (NONE, 0);
         Rec::each(raw, |r| match r {
-            Rec::Node { id, node, name } => theirs.entry(id).or_default().node = Some(Some((node, name.to_vec()))),
+            Rec::Node { id, node, name } => {
+                let c = theirs.entry(id).or_default();
+                plain = (id, c.did);
+                c.did |= if node.is_dir() { 0 } else { WROTE | MOVED | SET };
+                c.node = Some(Some((node, name.to_vec())));
+            }
             Rec::Dead(id) => theirs.entry(id).or_default().node = Some(None),
-            Rec::Did(id, what) => theirs.entry(id).or_default().did |= what,
+            Rec::Did(id, what) => {
+                let c = theirs.entry(id).or_default();
+                c.did = if plain.0 == id { plain.1 } else { c.did } | what;
+                plain.0 = NONE;
+            }
             Rec::Loc(b, _) => _ = places.insert(b),
             _ => {}
         })?;
@@ -246,7 +289,7 @@ impl Drive {
         t.save_all();
         let late: Vec<u32> = self.changed.lock().unwrap().drain().collect();
         if !late.is_empty() {
-            self.log(&t, WROTE, &late);
+            self.log(&t, &late.iter().map(|&id| (id, WROTE)).collect::<Vec<_>>());
         }
         let did: HashMap<u32, u8> = {
             let m = self.marks.lock().unwrap();
@@ -273,8 +316,8 @@ impl Drive {
                 if x == ROOT || back.contains(&x) || seen(x) || last(x).is_some() && !did.contains_key(&x) {
                     continue;
                 }
-                match (last(x), found.get(&x)) {
-                    (Some(n), _) | (None, Some(Some((n, _)))) => {
+                match (last(x), found.get(&x).map(|f| f.as_ref().map(|f| f.0))) {
+                    (Some(n), _) | (None, Some(Some(n))) => {
                         look.push(n);
                         back.insert(x);
                     }
@@ -285,12 +328,16 @@ impl Drive {
         }
         // The logs only have the places that changed.
         needs.extend(back.iter().filter(|x| !found.contains_key(x) && last(**x).is_some_and(|n| !n.is_dir() && !n.is_link() && n.size > 0)));
+        // Both computers wrote it. Of a large file, blocks from here can be in the bucket already, and then the list does
+        // not know any more what was there before.
+        let both: HashSet<u32> = theirs.iter().filter(|(id, c)| c.did & WROTE != 0 && !matches!(c.node, Some(None)) && seen(**id) && did.get(id).is_some_and(|w| w & WROTE != 0)).map(|x| *x.0).collect();
+        let large: Vec<u32> = both.iter().copied().filter(|&id| t.get(id).is_some_and(|n| n.is_large())).collect();
+        needs.extend(large.iter().filter(|x| !found.contains_key(x)));
         if !needs.is_empty() {
             return Ok(Merged::Needs(needs));
         }
 
         // What it was like here.
-        let both = |id: &u32| did.get(id).is_some_and(|w| w & WROTE != 0) && theirs[id].did & WROTE != 0 && !matches!(theirs[id].node, Some(None));
         let mut w = Work {
             d: self, t: &t, old: HashMap::new(), was: HashMap::new(), places, mine: HashSet::new(), redo: HashMap::new(), put: HashSet::new(),
             dirty: HashSet::new(), kept: HashSet::new(), moves: vec![],
@@ -302,18 +349,27 @@ impl Drive {
             if did.contains_key(&id) || matches!(c.node, Some(None)) && !list.links(id).is_empty() {
                 w.was.extend(o.blocks().into_iter().map(|b| (b, list.place(b))).map(|(b, p)| (b, (p.loc, p.cuts))));
             }
-            if n.parent != NONE && !n.is_dir() && !n.is_link() && both(&id) {
+            if both.contains(&id) {
                 room += o.runs.iter().map(|r| r.count).sum::<u32>();
             }
             w.old.insert(id, o);
+        }
+        let mut v = vec![];
+        Rec::Theirs(true).put(&mut v);
+        {
+            let m = self.marks.lock().unwrap();
+            for b in large.iter().flat_map(|id| w.old[id].blocks()).filter(|b| m.blocks.contains(b)) {
+                Rec::Loc(b, Loc::default()).put(&mut v);
+                w.places.insert(b);
+            }
+            w.mine = w.places.iter().copied().filter(|b| m.blocks.contains(b)).collect();
         }
         for &b in &w.places {
             let p = list.place(b);
             w.was.entry(b).or_insert((p.loc, p.cuts));
         }
-        {
-            let m = self.marks.lock().unwrap();
-            w.mine = w.places.iter().copied().filter(|b| m.blocks.contains(b)).collect();
+        if both.len() as u32 > list.ids.left() {
+            return Err(Error::other("no file numbers are left"));
         }
         if room > 0 {
             if room > list.blocks.left() {
@@ -325,10 +381,20 @@ impl Drive {
         }
 
         // First the drive as the others see it. From here on, everything must work out.
-        let mut v = vec![];
-        Rec::Theirs(true).put(&mut v);
+        let stop = |x: Error| -> ! {
+            // The journal knows nothing of this yet, so a new start is the safe way on.
+            eprintln!("cannot keep the changes of another computer, stopping: {x}");
+            std::process::abort()
+        };
         v.extend(raw);
-        back.iter().filter_map(|x| found.get(x)?.as_ref()).for_each(|x| v.extend(&x.1));
+        for x in back.iter().chain(&large).filter_map(|x| found.get(x)?.as_ref()) {
+            v.extend(&x.1);
+            Rec::each(&x.1, |r| if let Rec::Loc(b, _) = r && !w.places.contains(&b) {
+                let p = list.place(b);
+                w.was.entry(b).or_insert((p.loc, p.cuts));
+                w.places.insert(b);
+            })?;
+        }
         let open: HashSet<u32> = self.opens.lock().unwrap().keys().copied().collect();
         let mut left = HashSet::new();
         Rec::each(&v, |r| match r {
@@ -338,7 +404,7 @@ impl Drive {
                 left.insert(id);
             }
             r => list.apply(&r),
-        })?;
+        }).unwrap_or_else(|x| stop(x));
 
         // Then what was changed here goes on top of it.
         let mut ids: Vec<u32> = theirs.keys().copied().collect();
@@ -386,7 +452,7 @@ impl Drive {
                 // Neither of them wrote it, but one may have packed it anew and emptied the old place.
                 let lost = |n: &Node| n.is_packed() && list.place(n.first).loc.clen == 0 && self.cache.at(n.first).dirty.load(Acquire) == CLEAN;
                 if there && what & WROTE != 0 {
-                    w.split(&mut packs, id, n.parent, &name)?;
+                    w.split(&mut packs, id, n.parent, &name).unwrap_or_else(|x| stop(x));
                 } else if what & WROTE != 0 || !there && lost(&n) {
                     n = Node { parent: n.parent, mode: n.mode, ..o.n };
                     runs = o.runs.clone();
@@ -405,10 +471,10 @@ impl Drive {
             }
             w.redo.insert(id, if c.did & WROTE != 0 { what & !WROTE } else { what });
         }
-        // Something was put here into a folder that was deleted elsewhere.
+        // Something was put here into a folder that was deleted elsewhere. Anything else in there is on its way to
+        // another place: a file that is still being sent is named last.
         for &id in &ids {
-            if matches!(theirs[&id].node, Some(None)) && w.old.get(&id).is_some_and(|o| o.n.is_dir()) && t.get(id).is_none_or(|n| n.parent == NONE) && list.has_kids(id) {
-                left.remove(&id);
+            if matches!(theirs[&id].node, Some(None)) && w.old.get(&id).is_some_and(|o| o.n.is_dir()) && !t.is_dir(id) && list.kids(id).iter().any(|k| w.ours(*k)) {
                 w.revive(id);
             }
         }
@@ -433,16 +499,17 @@ impl Drive {
             }
         }
 
-        // The content that is here.
+        // The content that is here. What was sent from here counts, unless they wrote that file: elsewhere the block was
+        // only stored anew.
         let mut gone: HashSet<u32> = HashSet::new();
         let mut owners: HashMap<u32, bool> = HashMap::new();
-        for &b in &w.places {
-            let p = list.place(b);
-            let changed = match p.key {
-                DEAD_KEY => false,
-                PACKED => p.loc.rlen != w.was[&b].0.rlen && self.cache.at(b).dirty.load(Acquire) == CLEAN,
-                key => *owners.entry(key).or_insert_with(|| list.owner(key - 1).is_some_and(|id| !w.kept.contains(&id) && theirs.get(&id).is_some_and(|c| c.did & WROTE != 0))),
-            };
+        for b in w.places.iter().copied().collect::<Vec<_>>() {
+            let key = list.place(b).key;
+            let written = ![DEAD_KEY, PACKED].contains(&key) && *owners.entry(key).or_insert_with(|| list.owner(key - 1).is_some_and(|id| !w.kept.contains(&id) && theirs.get(&id).is_some_and(|c| c.did & WROTE != 0)));
+            if w.mine.contains(&b) && !written && key != DEAD_KEY && (key != PACKED || list.place(b).loc.clen > 0) {
+                w.keep(b, key == PACKED);
+            }
+            let changed = written || key == PACKED && list.place(b).loc.rlen != w.was[&b].0.rlen && self.cache.at(b).dirty.load(Acquire) == CLEAN;
             if changed { _ = gone.insert(b) } else { self.cache.relocated(b) }
         }
         let mut dropped = vec![];
@@ -457,11 +524,6 @@ impl Drive {
                 dropped.push((o.n.first, o.blocks()));
             }
         }
-        let stop = |x: Error| -> ! {
-            // The journal knows nothing of this yet, so a new start is the safe way on.
-            eprintln!("cannot keep the changes of another computer, stopping: {x}");
-            std::process::abort()
-        };
         let fresh = self.cache.unsafe_yet();
         let mut here = vec![];
         for (from, to, pairs) in &w.moves {
@@ -470,7 +532,7 @@ impl Drive {
             w.dirty.extend(pairs.iter().map(|x| x.1).filter(|&b| self.cache.at(b).dirty.load(Acquire) != CLEAN));
             gone.extend(pairs.iter().map(|x| x.0));
         }
-        let cached: HashSet<u32> = gone.iter().copied().filter(|&b| self.cache.present(b) || self.cache.at(b).parts.load(Acquire) != 0).collect();
+        let cached: HashSet<u32> = gone.iter().copied().filter(|&b| !self.cache.nothing(b)).collect();
         gone.iter().for_each(|&b| self.cache.outdated(b));
 
         // The kernel hears of old and new names.
@@ -484,7 +546,7 @@ impl Drive {
         // One step in the journal: what is theirs, and what of ours has to go out after it.
         {
             let mut m = self.marks.lock().unwrap();
-            for id in ids.iter().filter(|id| theirs[id].node.is_some()).chain(&back) {
+            for id in ids.iter().filter(|id| theirs[id].node.is_some()).chain(&back).chain(&large) {
                 m.nodes.remove(id);
             }
             w.places.iter().for_each(|b| _ = m.blocks.remove(b));
@@ -494,7 +556,7 @@ impl Drive {
             m.edits += 1;
             Rec::Theirs(false).put(&mut v);
             gone.iter().for_each(|&b| Rec::Gone(b).put(&mut v));
-            w.redo.keys().for_each(|id| self.put_file(&t, &mut v, *id, m.nodes[id]));
+            w.redo.keys().for_each(|&id| t.put_change(&mut v, id, m.nodes[&id]));
             w.put.iter().for_each(|&b| self.cache.put_place(b, &mut v));
             here.iter().for_each(|&b| Rec::Here(b).put(&mut v));
             w.dirty.iter().for_each(|&b| Rec::Dirty(b).put(&mut v));
@@ -544,7 +606,7 @@ impl Drive {
                 }
                 size += logs.last().unwrap().len();
             }
-            self.crowd.store(self.cache.seconds().max(1), Relaxed);
+            self.with.crowd.store(self.cache.seconds().max(1), Relaxed);
             let (seq, raw) = (from + logs.len() as u32 - 1, logs.concat());
             // What a program wrote through a mapping of a file comes first.
             let mut wrote = vec![];
@@ -569,7 +631,7 @@ impl Drive {
                         break;
                     }
                     Merged::Needs(ids) => {
-                        let more = self.look_up(&ids).await?;
+                        let more = self.look_up(&ids, seq).await?;
                         Arc::make_mut(&mut found).extend(more);
                     }
                     Merged::Numbers => self.numbers().await?,
@@ -582,13 +644,13 @@ impl Drive {
     fn clear_out(&self, mut blocks: HashSet<u32>) -> io::Result<()> {
         self.cache.sync(false)?;
         let _g = self.cache.guard.write().unwrap();
-        blocks.retain(|&b| self.cache.at(b).state.load(Acquire) == ABSENT && self.cache.at(b).parts.load(Acquire) == 0);
+        blocks.retain(|&b| self.cache.nothing(b));
         self.cache.clear_out(&blocks)
     }
     /// Has the kernel forget things. It may ask for some of them at once, so nothing may be locked here.
     async fn tell(self: &Arc<Self>, what: Vec<Tell>) {
         let me = self.clone();
-        let done = tokio::task::spawn_blocking(move || if let Some(f) = me.kernel.get() { what.iter().for_each(f) });
+        let done = tokio::task::spawn_blocking(move || if let Some(f) = me.with.kernel.get() { what.iter().for_each(f) });
         let _ = tokio::time::timeout(Duration::from_secs(10), done).await;
     }
 
@@ -596,7 +658,7 @@ impl Drive {
     /// not go on from where it was: nobody would see what it sends.
     async fn not_too_late(&self, seq: u32) -> io::Result<()> {
         let today = now() / 1_000_000_000;
-        if self.checked.load(Relaxed) + 86400 > today {
+        if self.with.checked.load(Relaxed) + 86400 > today {
             return Ok(());
         }
         if seq_of(&unseal(&self.store.get("index").await?)?)? > seq {
@@ -606,30 +668,27 @@ impl Drive {
             }
             return Ok(());
         }
-        self.checked.store(today, Relaxed);
+        self.with.checked.store(today, Relaxed);
         Ok(())
     }
 
     /// Looks up files in the bucket, with everything that belongs to them.
-    async fn look_up(&self, ids: &HashSet<u32>) -> io::Result<Found> {
+    async fn look_up(&self, ids: &HashSet<u32>, seq: u32) -> io::Result<Found> {
         for _ in 0..4 {
-            match self.look_up_once(ids).await {
+            match self.look_up_once(ids, seq).await {
                 // Somebody wrote the listing anew meanwhile.
                 Err(x) if x.kind() == ErrorKind::NotFound => tokio::time::sleep(Duration::from_millis(300)).await,
                 r => return r,
             }
         }
-        self.look_up_once(ids).await
+        self.look_up_once(ids, seq).await
     }
-    async fn look_up_once(&self, ids: &HashSet<u32>) -> io::Result<Found> {
+    /// As they were after this log.
+    async fn look_up_once(&self, ids: &HashSet<u32>, seq: u32) -> io::Result<Found> {
         let index = Index::read(&self.store).await?;
         let mut logs = vec![];
-        for n in index.seq + 1.. {
-            match self.store.get(&log_name(n)).await {
-                Ok(x) => logs.push(unseal(&x)?),
-                Err(x) if x.kind() == ErrorKind::NotFound => break,
-                Err(x) => return Err(x),
-            }
+        for n in index.seq + 1..=seq {
+            logs.push(unseal(&self.store.get(&log_name(n)).await?)?);
         }
         let mut files: HashMap<u32, Old> = HashMap::new();
         for raw in index.parts_with(&self.store, FILES, ids.iter().copied()).await?.iter().chain(&logs) {
@@ -667,27 +726,29 @@ impl Drive {
     pub async fn follow(self: &Arc<Self>) -> io::Result<u64> {
         let seq = self.marks.lock().unwrap().seq;
         if self.store.exists(&log_name(seq + 1)).await? {
-            self.behind.store(true, Relaxed); // what is being sent comes to an end
+            self.with.behind.store(true, Relaxed); // what is being sent comes to an end
             let _one = self.sending.lock().await;
-            self.behind.store(false, Relaxed);
+            self.with.behind.store(false, Relaxed);
             self.catch_up().await?;
         }
         // Now and then: who else uses this drive.
-        let (now, last) = (self.cache.seconds(), self.asked.load(Relaxed));
+        let (now, last) = (self.cache.seconds(), self.with.asked.load(Relaxed));
         if last == 0 || last + 3600 < now {
-            self.asked.store(now.max(1), Relaxed);
+            let seq = { self.marks.lock().unwrap().seq };
+            self.not_too_late(seq).await?;
+            self.with.asked.store(now.max(1), Relaxed);
             if self.others().await?.is_some() {
-                self.crowd.store(now.max(1), Relaxed);
+                self.with.crowd.store(now.max(1), Relaxed);
             }
         }
         self.note(false).await?;
         let busy = self.cache.touches() + self.marks.lock().unwrap().edits;
-        if self.busy.swap(busy, Relaxed) != busy {
-            self.used.store(now, Relaxed);
+        if self.with.busy.swap(busy, Relaxed) != busy {
+            self.with.used.store(now, Relaxed);
         }
-        Ok(match self.crowd.load(Relaxed) {
-            0 => 60,
-            _ if self.used.load(Relaxed) + 300 > now => self.limits.look,
+        Ok(match self.with.crowd.load(Relaxed) {
+            0 => self.limits.look * 12,
+            _ if self.with.used.load(Relaxed) + 300 > now => self.limits.look,
             _ => 30,
         })
     }
@@ -696,18 +757,17 @@ impl Drive {
     /// Until all of them are past the point where something was deleted, it stays in the bucket.
     pub async fn note(&self, stop: bool) -> io::Result<()> {
         let seq = {
-            let sent = self.all_sent();
             let m = self.marks.lock().unwrap();
-            if !sent { None } else { Some(m.seq) }
+            (m.nodes.is_empty() && m.blocks.is_empty() && m.going.0.is_empty() && m.going.1.is_empty() && self.cache.unsent.load(Relaxed) == 0).then_some(m.seq)
         };
-        let (when, last) = (now() / 1_000_000_000, self.noted.load(Relaxed));
-        let before = self.noted_seq.load(Relaxed);
+        let (when, last) = (now() / 1_000_000_000, self.with.noted.load(Relaxed));
+        let before = self.with.noted_seq.load(Relaxed);
         let seq = seq.unwrap_or(before);
-        let news = seq != before && self.crowd.load(Relaxed) != 0 && (stop || last + self.limits.note <= when);
+        let news = seq != before && self.with.crowd.load(Relaxed) != 0 && (stop || last + self.limits.note <= when);
         if news || last + 86400 <= when {
             write_note(&self.store, self.who, seq, when).await?;
-            self.noted.store(when, Relaxed);
-            self.noted_seq.store(seq, Relaxed);
+            self.with.noted.store(when, Relaxed);
+            self.with.noted_seq.store(seq, Relaxed);
         }
         Ok(())
     }
@@ -746,7 +806,7 @@ pub(super) struct Index {
     pub seq: u32,
     pub tag: String,
     pub parts: Vec<(u32, u32, u64, u32)>,
-    /// Logs before this one are gone.
+    /// Logs before this one can be gone.
     pub logs: u32,
     pub raw: Vec<u8>,
 }
@@ -757,7 +817,7 @@ impl Index {
         let (mut seq, mut logs, mut parts) = (0, None, vec![]);
         Rec::each(&raw, |r| match r {
             Rec::Count { seq: s, .. } => seq = s,
-            Rec::Upto(n) => logs = Some(n as u32),
+            Rec::Upto(n) => logs = Some(n as u32), // the first log that is still there
             Rec::Part { kind, lo, name, n } => parts.push((kind, lo, name, n)),
             _ => {}
         })?;
@@ -778,9 +838,11 @@ impl Index {
 
 /// This computer's name, as people know it.
 pub(super) fn computer() -> String {
-    let mut buf = [0u8; 256];
-    unsafe { libc::gethostname(buf.as_mut_ptr().cast(), 255) };
-    let name = std::env::var("ATTIC_NAME").unwrap_or_else(|_| String::from_utf8_lossy(buf.split(|&c| c == 0).next().unwrap_or_default()).into_owned());
+    let name = std::env::var("ATTIC_NAME").unwrap_or_else(|_| {
+        let mut buf = [0u8; 256];
+        unsafe { libc::gethostname(buf.as_mut_ptr().cast(), 255) };
+        String::from_utf8_lossy(buf.split(|&c| c == 0).next().unwrap_or_default()).into_owned()
+    });
     let name: String = name.trim_end_matches(".local").chars().filter(|c| !c.is_control() && *c != '/').take(40).collect();
     if name.is_empty() { "another computer".into() } else { name }
 }
