@@ -2,7 +2,7 @@
 //! what changed. Locks are always taken in this order: bufs, guard, pack, tree, marks, list, journal.
 //! A change is made in the list before it is noted in the journal, so that a commit of the list never misses one.
 use crate::cache::*;
-use crate::journal::Journal;
+use crate::journal::{Journal, Safe};
 use crate::list::*;
 use crate::lock::{Mutex, MutexGuard, RwLock};
 use crate::store::Store;
@@ -1111,7 +1111,8 @@ impl Drive {
             }
             self.settle_in(&mut bufs, id)?;
         }
-        self.sync().map_err(io_err)
+        self.log_changed(None);
+        self.cache.sync_as(false, Safe::InOrder).map_err(io_err)
     }
     /// Commits the list when the journal has become long, because a start after a crash has to read it all.
     pub async fn shorten(self: &Arc<Self>) -> io::Result<()> {
@@ -1158,7 +1159,12 @@ impl Drive {
     /// takes seconds for it, and what was closed meanwhile must not wait for that.
     pub fn save(&self) {
         for n in 1u32.. {
-            std::thread::sleep(Duration::from_secs(5));
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_secs(1));
+                if let Err(x) = self.journal.arrive() {
+                    eprintln!("cannot save on the disk: {x}");
+                }
+            }
             let mut r = if n % 6 == 0 { self.cache.note_arrivals() } else { Ok(()) };
             let changed = !self.cache.idle();
             if changed {

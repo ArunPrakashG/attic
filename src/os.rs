@@ -55,6 +55,10 @@ mod this {
     pub fn keep_compressing(f: &File) {
         unsafe { libc::fsetxattr(f.as_raw_fd(), c"btrfs.compression".as_ptr(), b"zstd".as_ptr().cast(), 4, 0) };
     }
+    /// Would have the disk keep what was written before this apart from what follows. Not possible here.
+    pub fn sync_in_order(_f: &File) -> io::Result<bool> {
+        Ok(false)
+    }
     /// Nothing to do: only what is written takes space.
     pub fn keep_sparse(_f: &File) {}
     /// Puts everything in the cache folder on the disk.
@@ -85,15 +89,10 @@ mod this {
         fn malloc_zone_pressure_relief(zone: *mut libc::c_void, goal: usize) -> usize;
         fn fsync_volume_np(fd: libc::c_int, flags: libc::c_int) -> libc::c_int;
     }
-    /// What programs wrote may still wait in macOS. Taking the drive away has it all sent here. When that is not
-    /// possible because a file is in use, it is sent all the same. Returns whether the drive is gone.
-    pub fn unmount(dir: &Path) -> bool {
+    /// Has macOS hand over what programs wrote and it still holds. Works only while the drive is running.
+    pub fn write_back(dir: &Path) -> io::Result<()> {
         const SYNC_VOLUME_WAIT: libc::c_int = 2;
-        let gone = std::process::Command::new("/sbin/umount").arg(dir).status().is_ok_and(|s| s.success());
-        if !gone && let Err(x) = File::open(dir).and_then(|d| answer(unsafe { fsync_volume_np(d.as_raw_fd(), SYNC_VOLUME_WAIT) })) {
-            eprintln!("the last changes may not have arrived: {x}");
-        }
-        gone
+        answer(unsafe { fsync_volume_np(File::open(dir)?.as_raw_fd(), SYNC_VOLUME_WAIT) })
     }
     /// A number that changes with every start of the Mac.
     pub fn boot() -> String {
@@ -127,6 +126,11 @@ mod this {
         let mut b = vec![0; (end - at).max(0) as usize];
         from.read_exact_at(&mut b, at as u64)?;
         to.write_all_at(&b, at as u64)
+    }
+    /// After a power cut the disk has nothing that was written after this without having what was written before. Much
+    /// faster than waiting until it is all there, which macOS itself does not do for fsync either.
+    pub fn sync_in_order(f: &File) -> io::Result<bool> {
+        Ok(unsafe { libc::fcntl(f.as_raw_fd(), libc::F_BARRIERFSYNC) } == 0)
     }
     /// APFS does not compress what programs write.
     pub fn keep_compressing(_f: &File) {}

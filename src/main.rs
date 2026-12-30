@@ -553,6 +553,21 @@ fn write_back(dir: &Path) -> io::Result<()> {
     if unsafe { libc::syncfs(std::os::fd::AsRawFd::as_raw_fd(&f)) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
+/// Set once the drive is mounted.
+#[cfg(target_os = "macos")]
+static MOUNTED: std::sync::Mutex<Option<SessionUnmounter>> = std::sync::Mutex::new(None);
+/// Takes the drive away, and answers macOS until it is done with that. After an unmount by anyone else the answers end
+/// as soon as the drive is gone from the list of mounts, and macOS may then wait minutes for the last of them.
+/// When a file is in use the drive stays, but what programs wrote is here afterwards.
+#[cfg(target_os = "macos")]
+fn unmount(dir: &Path) -> io::Result<()> {
+    let r = MOUNTED.lock().unwrap().as_mut().map_or(Ok(()), |m| m.unmount());
+    if r.is_err() && let Err(x) = os::write_back(dir) {
+        eprintln!("the last changes may not have arrived: {x}");
+    }
+    r
+}
+
 /// Asks a running drive something through the socket in its cache folder.
 fn ask(cache: &str, what: &str) -> io::Result<()> {
     let mut s = std::os::unix::net::UnixStream::connect(Path::new(cache).join("ctl")).map_err(|_| io::Error::other("no drive is running with this cache folder"))?;
@@ -582,6 +597,14 @@ fn listen(d: Arc<Drive>, cache: &Path, uid: u32, gid: u32, rt: tokio::runtime::H
                     std::thread::sleep(Duration::from_secs(5));
                 }
             }
+            #[cfg(target_os = "macos")]
+            if q == "unmount" {
+                let _ = match d.cache.mount.get().map_or(Ok(()), |m| unmount(m)) {
+                    Ok(()) => writeln!(s, "unmounted"),
+                    Err(x) => writeln!(s, "not unmounted: {x}"),
+                };
+                return;
+            }
             let line = rt.block_on(d.store.reachable());
             let _ = s.write_all(d.status(line).as_bytes());
         });
@@ -598,6 +621,8 @@ fn main() -> io::Result<()> {
         ["pack", src, url] => rt.block_on(pack::pack(Path::new(src), Arc::new(store::Store::new(url)?))),
         ["status", cache] => ask(cache, "status"),
         ["sync", cache] => ask(cache, "sync"),
+        #[cfg(target_os = "macos")]
+        ["unmount", cache] => ask(cache, "unmount"),
         ["mount", url, dir, cache, budget_mb, ref opts @ ..] => {
             let t = Instant::now();
             let store = Arc::new(store::Store::new(url)?);
@@ -664,7 +689,7 @@ fn main() -> io::Result<()> {
                 tokio::select! { _ = a.recv() => {}, _ = b.recv() => {} }
                 // When the drive could be taken away, the mount below ends, and with it this program.
                 #[cfg(target_os = "macos")]
-                if tokio::task::spawn_blocking(move || os::unmount(&at)).await.unwrap_or(false) {
+                if tokio::task::spawn_blocking(move || unmount(&at).inspect_err(|x| eprintln!("could not unmount: {x}")).is_ok()).await.unwrap_or(false) {
                     return;
                 }
                 #[cfg(target_os = "linux")]
@@ -708,7 +733,12 @@ fn main() -> io::Result<()> {
             c.n_threads = Some(4);
             c.clone_fd = cfg!(target_os = "linux");
             let _ = d.cache.mount.set(std::fs::canonicalize(dir)?);
-            fuser::mount(fs, dir, &c)?;
+            let mut s = Session::new(fs, dir, &c)?;
+            #[cfg(target_os = "macos")]
+            MOUNTED.lock().unwrap().replace(s.unmount_callable());
+            #[cfg(target_os = "linux")]
+            let _ = &mut s;
+            s.run()?;
             // Let an upload under way finish, but do not hold up a shutdown for it.
             let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), d.sending.lock()).await.map(|_| ()) });
             d.stop()?;
@@ -719,7 +749,7 @@ fn main() -> io::Result<()> {
         _ => {
             eprintln!("attic pack <folder> <bucket url>\nattic mount <bucket url> <mount point> <cache folder> <cache MB> [list=<MB of memory for the list of files>] [nolearn]\nattic status <cache folder>\nattic sync <cache folder>");
             #[cfg(target_os = "macos")]
-            eprintln!("After the cache size of attic mount: o=<option>[,<option>...] for mount options of macOS. o=nowatcher keeps the mount when this program dies.");
+            eprintln!("attic unmount <cache folder>\nAfter the cache size of attic mount: o=<option>[,<option>...] for mount options of macOS. o=nowatcher keeps the mount when this program dies.");
             std::process::exit(2)
         }
     }

@@ -1,7 +1,7 @@
 //! Local content and fetching. Every block has a fixed place in a sparse file, so a cached
 //! read is one pread, and the kernel's page cache does the job of a memory cache.
 //! Changed blocks live here too, until the uploader has sent them.
-use crate::journal::Journal;
+use crate::journal::{Journal, Safe};
 use crate::list::*;
 use crate::lock::{Mutex, MutexGuard, RwLock};
 use crate::os::punch;
@@ -843,9 +843,12 @@ impl Cache {
     }
     /// Makes the journal and all content written so far survive a power cut. full: put the content in its own files.
     pub fn sync(&self, full: bool) -> io::Result<()> {
+        self.sync_as(full, Safe::Fully)
+    }
+    pub fn sync_as(&self, full: bool, how: Safe) -> io::Result<()> {
         let doomed = std::mem::take(&mut *self.doomed.lock().unwrap());
         let more = { let w = self.written.lock().unwrap(); w.bytes > 0 || full && !w.files.is_empty() };
-        let r = self.journal.sync(more, || self.content(full));
+        let r = self.journal.sync(more, how, || self.content(full));
         if r.is_ok() {
             doomed.iter().for_each(|k| { let _ = fs::remove_file(self.dir.join("f").join(k.to_string())); });
         } else {

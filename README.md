@@ -101,8 +101,12 @@ An experiment so far, not for real files. `install.sh` is for Linux only.
 
     cargo build --release --features nfs
     attic mount <bucket url> <mount point> <cache folder> <cache MB>
+    attic unmount <cache folder>
 
 - With `nfs` nothing has to be installed: macOS mounts the drive with its own NFS client, over a socket that only this user can reach. Without it, macFUSE 5.5 or newer is needed.
+- Take the drive away with `attic unmount`. After an eject in the Finder or a plain `umount`, macOS may keep that program waiting for about five minutes. Nothing is lost by it.
+- Copying many small files takes about 8 ms for each, most of it for the attributes that macOS adds.
+- A power cut can take the last second of what was saved, as on the Mac's own disk.
 - When Attic is killed while programs write, macOS can get stuck taking the mount away. Only a restart of the Mac clears that. What was synced is still there afterwards.
 - Attributes that macOS adds to files are kept as `._name` files, which also show on Linux. The ones that only note which program made a file are dropped. A file with a resource fork cannot be copied onto the drive whole.
 - Keep the cache folder out of Time Machine with `tmutil addexclusion <cache folder>`, because its files look far larger than they are. Do not put it in `~/Library/Caches`: programs that clean up empty that, and it holds changes that were not sent yet.
