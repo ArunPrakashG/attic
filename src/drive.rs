@@ -2,7 +2,7 @@
 //! what changed. Locks are always taken in this order: bufs, guard, pack, tree, marks, list, journal.
 //! A change is made in the list before it is noted in the journal, so that a commit of the list never misses one.
 use crate::cache::*;
-use crate::journal::Journal;
+use crate::journal::{Journal, Safe};
 use crate::list::*;
 use crate::lock::{Mutex, MutexGuard, RwLock};
 use crate::store::Store;
@@ -111,7 +111,7 @@ impl Limits {
             return Limits { list_mb: 1, groups: 2, logs: 3, waste: 1 << 20, notes: 200 << 10, rest: 5 };
         }
         // A quarter of the memory goes to the places of blocks, 4 KiB for each 64 of them.
-        Limits { list_mb: list_mb - list_mb / 4, groups: (list_mb as usize) << 6, logs: 50, waste: 256 << 20, notes: 8 << 20, rest: 600 }
+        Limits { list_mb: list_mb - list_mb / 4, groups: (list_mb << 12) as usize / GROUP as usize, logs: 50, waste: 256 << 20, notes: 8 << 20, rest: 600 }
     }
 }
 /// Whether so little of a packed block is still in use that its files are better packed anew.
@@ -343,7 +343,8 @@ impl Drive {
         let t = self.tree.write().unwrap();
         t.save_all();
         self.cache.sync(true)?;
-        if end {
+        // The journal below says of all blocks here that they are safe, those just fetched among them.
+        if end || cfg!(target_os = "macos") {
             self.cache.sync_all()?;
         }
         // The new journal begins with what the list does not say: what is here, and what was not sent.
@@ -1110,7 +1111,8 @@ impl Drive {
             }
             self.settle_in(&mut bufs, id)?;
         }
-        self.sync().map_err(io_err)
+        self.log_changed(None);
+        self.cache.sync_as(false, Safe::InOrder).map_err(io_err)
     }
     /// Commits the list when the journal has become long, because a start after a crash has to read it all.
     pub async fn shorten(self: &Arc<Self>) -> io::Result<()> {
@@ -1142,7 +1144,7 @@ impl Drive {
                     self.changed.lock().unwrap().shrink_to_fit();
                     self.opens.lock().unwrap().shrink_to_fit();
                     self.often.lock().unwrap().shrink_to_fit();
-                    unsafe { libc::malloc_trim(0) };
+                    crate::os::give_back_memory();
                 }
                 before = seq;
             }
@@ -1157,7 +1159,12 @@ impl Drive {
     /// takes seconds for it, and what was closed meanwhile must not wait for that.
     pub fn save(&self) {
         for n in 1u32.. {
-            std::thread::sleep(Duration::from_secs(5));
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_secs(1));
+                if let Err(x) = self.journal.arrive() {
+                    eprintln!("cannot save on the disk: {x}");
+                }
+            }
             let mut r = if n % 6 == 0 { self.cache.note_arrivals() } else { Ok(()) };
             let changed = !self.cache.idle();
             if changed {

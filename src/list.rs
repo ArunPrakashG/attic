@@ -17,8 +17,7 @@ pub const DEAD_KEY: u32 = u32::MAX;
 
 /// Room for 2,048 TB of blocks. Only the part in use takes memory.
 pub const MAX_BLOCKS: usize = 1 << 31;
-/// Places are loaded for this many blocks at a time, which is one page of memory.
-pub const GROUP: u32 = 64;
+pub use crate::os::GROUP;
 /// Files that were looked at lately.
 const NEAR: usize = 8192;
 /// Most entries in one part of the listing in the bucket.
@@ -134,6 +133,7 @@ impl List {
         c.set_prepared_statement_cache_capacity(64);
         c.execute_batch(&format!("
             PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+            PRAGMA fullfsync=ON; PRAGMA checkpoint_fullfsync=ON; -- for macOS, where a plain fsync stops at the drive's own cache
             PRAGMA cache_size=-{}; PRAGMA journal_size_limit=4194304;
             BEGIN;
             CREATE TABLE IF NOT EXISTS nodes(id INTEGER PRIMARY KEY, parent INTEGER, mode INTEGER, first INTEGER, aux INTEGER, size INTEGER, mtime INTEGER, name BLOB);
@@ -383,6 +383,9 @@ impl List {
             }
         }
     }
+    fn page(&self, g: u32) -> *mut libc::c_void {
+        unsafe { self.slots.0.add((g * GROUP) as usize).cast() }
+    }
     fn load(&self, g: u32) {
         let mut db = self.db();
         if self.version[g].load(Relaxed) & 1 == 1 {
@@ -390,6 +393,7 @@ impl List {
         }
         fence(Release); // whoever sees one of the values below also sees that the version changed
         let (from, to) = (g * GROUP, g * GROUP + (GROUP - 1));
+        crate::os::use_pages(self.page(g), GROUP as usize * size_of::<Slot>());
         for b in from..=to {
             self.slots[b].iter().enumerate().for_each(|(i, x)| x.store(if i == 4 { DEAD_KEY } else { 0 }, Relaxed));
         }
@@ -425,8 +429,8 @@ impl List {
                 self.version[old].fetch_add(1, AcqRel);
             }
             fence(Release);
-            // One page exactly. It reads as zeros afterwards, but nobody trusts it with an even version.
-            unsafe { libc::madvise(self.slots.0.add((old * GROUP) as usize).cast(), GROUP as usize * size_of::<Slot>(), libc::MADV_DONTNEED) };
+            // One page exactly. Nobody trusts what it reads as afterwards, with an even version.
+            crate::os::drop_pages(self.page(old), GROUP as usize * size_of::<Slot>());
         }
     }
 

@@ -1,9 +1,10 @@
 //! Local content and fetching. Every block has a fixed place in a sparse file, so a cached
 //! read is one pread, and the kernel's page cache does the job of a memory cache.
 //! Changed blocks live here too, until the uploader has sent them.
-use crate::journal::Journal;
+use crate::journal::{Journal, Safe};
 use crate::list::*;
 use crate::lock::{Mutex, MutexGuard, RwLock};
+use crate::os::punch;
 use crate::store::Store;
 use crate::tree::*;
 use futures_util::StreamExt;
@@ -215,12 +216,6 @@ const PACKED_FILE: u32 = NONE;
 /// The mode of a content file that the kernel was given.
 const SHOWN: u32 = 0o444;
 
-fn punch(f: &File, pos: u64, len: u64) {
-    unsafe {
-        libc::fallocate(f.as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, pos as i64, len as i64);
-    }
-}
-
 /// The stretches of a file that take space on the disk.
 fn filled(f: &File) -> io::Result<Vec<(u64, u64)>> {
     let (mut v, mut at) = (vec![], 0i64);
@@ -283,6 +278,7 @@ impl Cache {
     pub fn open(store: Arc<Store>, journal: Arc<Journal>, list: Arc<List>, dir: &Path, budget: u64, learn: bool, rt: tokio::runtime::Handle) -> io::Result<Cache> {
         fs::create_dir_all(dir.join("f"))?;
         let small = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("small"))?;
+        crate::os::keep_sparse(&small);
         Ok(Cache {
             store, journal, list, dir: dir.into(), small, large: Default::default(), t: Table::new(MAX_BLOCKS)?, met: Table::new(MAX_BLOCKS / GROUP as usize / 64)?, land: std::array::from_fn(|_| Mutex::new(())), order: vec![],
             clock: 1.into(), share: ((budget / BLOCK / 2) as u32).into(), third: std::env::var("ATTIC_APART").ok().and_then(|s| s.parse().ok()).unwrap_or(APART).max(3) / 3, began: Instant::now(), waiters: Default::default(), predict: Default::default(), guard: RwLock::new(()), pinned: Default::default(), shown: Default::default(), mount: OnceLock::new(),
@@ -347,7 +343,7 @@ impl Cache {
                 *self.weight.lock().unwrap() = Some((mb, held));
                 // The disk compresses. All small files share one file there, which must not lose that by a few of them.
                 if mb < held / 10 * 9 && !self.squeezed.swap(true, Relaxed) {
-                    crate::weight::keep_compressing(&self.small);
+                    crate::os::keep_compressing(&self.small);
                 }
             }
             Err(x) => eprintln!("cannot measure the cache: {x}"),
@@ -592,16 +588,9 @@ impl Cache {
     fn renew(&self, first: u32, old: &File, keep: impl Iterator<Item = u32>) -> io::Result<()> {
         let (path, new) = (self.dir.join("f").join(first.to_string()), self.dir.join("f").join(format!("{first}.new")));
         let (f, end) = (File::create(&new)?, old.metadata()?.len());
+        crate::os::keep_sparse(&f);
         for k in keep {
-            let (mut at, to) = (k as i64 * BLOCK as i64, ((k as u64 + 1) * BLOCK).min(end) as i64);
-            while at < to {
-                let mut out = at;
-                match unsafe { libc::copy_file_range(old.as_raw_fd(), &mut at, f.as_raw_fd(), &mut out, (to - at) as usize, 0) } {
-                    0 => break,
-                    n if n < 0 => return Err(io::Error::last_os_error()),
-                    _ => {}
-                }
-            }
+            crate::os::copy(old, &f, k as i64 * BLOCK as i64, ((k as u64 + 1) * BLOCK).min(end) as i64)?;
         }
         f.set_len(end)?;
         f.sync_all()?;
@@ -642,6 +631,7 @@ impl Cache {
             m.retain(|_, f| Arc::strong_count(f) > 1);
         }
         let f = Arc::new(OpenOptions::new().read(true).write(true).create(true).truncate(false).open(self.dir.join("f").join(first.to_string()))?);
+        crate::os::keep_sparse(&f);
         m.insert(first, f.clone());
         Ok(f)
     }
@@ -853,9 +843,12 @@ impl Cache {
     }
     /// Makes the journal and all content written so far survive a power cut. full: put the content in its own files.
     pub fn sync(&self, full: bool) -> io::Result<()> {
+        self.sync_as(full, Safe::Fully)
+    }
+    pub fn sync_as(&self, full: bool, how: Safe) -> io::Result<()> {
         let doomed = std::mem::take(&mut *self.doomed.lock().unwrap());
         let more = { let w = self.written.lock().unwrap(); w.bytes > 0 || full && !w.files.is_empty() };
-        let r = self.journal.sync(more, || self.content(full));
+        let r = self.journal.sync(more, how, || self.content(full));
         if r.is_ok() {
             doomed.iter().for_each(|k| { let _ = fs::remove_file(self.dir.join("f").join(k.to_string())); });
         } else {
@@ -869,10 +862,7 @@ impl Cache {
     }
     /// Puts everything in this cache folder on the disk.
     pub fn sync_all(&self) -> io::Result<()> {
-        if unsafe { libc::syncfs(self.small.as_raw_fd()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        crate::os::sync_folder(&self.dir, &self.small)
     }
     pub fn note_arrivals(&self) -> io::Result<()> {
         let new = self.arrived.lock().unwrap().clone();

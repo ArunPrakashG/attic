@@ -68,8 +68,3 @@ pub fn of(dir: &Path, more: &File) -> io::Result<u64> {
     }
     Ok(sum)
 }
-
-/// btrfs can mark a file as not worth compressing once a part of it did not shrink. This takes the mark off for good.
-pub fn keep_compressing(f: &File) {
-    unsafe { libc::fsetxattr(f.as_raw_fd(), c"btrfs.compression".as_ptr(), b"zstd".as_ptr().cast(), 4, 0) };
-}

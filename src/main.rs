@@ -3,6 +3,7 @@ mod drive;
 mod journal;
 mod list;
 mod lock;
+mod os;
 mod pack;
 mod store;
 mod tree;
@@ -11,6 +12,7 @@ mod weight;
 use lock::Mutex;
 use drive::Drive;
 use fuser::*;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
@@ -26,6 +28,7 @@ const LIST_MB: u32 = 60;
 /// Every change goes through this program, so the kernel may remember what it was told.
 const FOREVER: Duration = Duration::from_secs(86400 * 365);
 /// Programs that read files on their own account. They may look at what is here, but do not make the drive fetch things.
+#[cfg(target_os = "linux")]
 const UNINVITED: [&str; 12] = ["localsearch", "localsearch-3", "localsearch-ext", "tracker-miner-f", "tracker-extract", "baloo_file", "baloo_file_extr", "tumblerd", "ffmpegthumbnail", "totem-video-thu", "gnome-desktop-t", "updatedb"];
 
 #[derive(Default)]
@@ -52,11 +55,22 @@ fn id(ino: INodeNo) -> u32 {
 fn no(x: i32) -> Errno {
     Errno::from_i32(x)
 }
+/// macOS does not say who asks. Spotlight stays away by itself, because the mount is not one to browse.
+#[cfg(target_os = "macos")]
+fn uninvited(_pid: u32) -> bool {
+    false
+}
+#[cfg(target_os = "linux")]
 fn uninvited(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| UNINVITED.contains(&c.trim_end()))
 }
+#[cfg(target_os = "macos")]
+fn previews(_pid: u32, _f: OpenFlags) -> bool {
+    false
+}
 /// The file manager Folio makes a preview: it reads whole pictures, but only of the files on the screen, so the next
 /// ones are not wanted. It copies from the same kind of thread, but opens the file in another way for that.
+#[cfg(target_os = "linux")]
 fn previews(pid: u32, f: OpenFlags) -> bool {
     let of = |pid: &str, what: &str| std::fs::read_to_string(format!("/proc/{pid}/{what}")).unwrap_or_default();
     let s = of(&pid.to_string(), "status");
@@ -65,6 +79,48 @@ fn previews(pid: u32, f: OpenFlags) -> bool {
 }
 
 impl Attic {
+    /// macOS programs may write é as an e and an accent, and expect to find it either way. Other systems write one
+    /// letter and tell the two apart. So a name is taken as it is if there is one like that, and as one letter if not.
+    #[cfg(target_os = "macos")]
+    fn name<'a>(&self, dir: INodeNo, name: &'a OsStr) -> Cow<'a, [u8]> {
+        let raw = name.as_bytes();
+        let Some(s) = name.to_str().filter(|s| !s.is_ascii()) else { return raw.into() };
+        let t = self.d.tree.read().unwrap();
+        let one = icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(s).into_owned();
+        let two = icu_normalizer::DecomposingNormalizerBorrowed::new_nfd().normalize(s).into_owned();
+        let there = |s: &str| t.lookup(id(dir), s.as_bytes()).is_some();
+        if there(s) { raw.into() } else if !there(&one) && there(&two) { two.into_bytes().into() } else { one.into_bytes().into() }
+    }
+    /// macOS keeps what it notes about a file beside it, in "._name", because this drive cannot. On nearly every file it
+    /// notes which program made it. Nobody misses that, so a file with nothing more in it goes away when it is closed.
+    /// Returns its folder and name.
+    #[cfg(target_os = "macos")]
+    fn trifle(&self, i: u32) -> Option<(u32, Vec<u8>)> {
+        let (n, name) = self.d.tree.read().unwrap().row(i)?;
+        if !name.starts_with(b"._") || n.kind() != libc::S_IFREG || n.size > 4096 {
+            return None;
+        }
+        let x = self.d.read(i, 0, 4096, Some(&|| false)).ok()??;
+        // An AppleDouble file as the kernel writes it: 32 bytes for the Finder, a list of attributes, and an empty resource fork.
+        let num = |at: usize, len: usize| x.get(at..at + len).map(|b| b.iter().fold(0, |a, b| a << 8 | *b as usize));
+        let plain = num(0, 4)? == 0x51607 && num(24, 2)? == 2 && num(26, 4)? == 9 && num(38, 4)? == 2 && num(46, 4)? == 286;
+        if !plain || x.get(50..82)?.iter().any(|b| *b != 0) || x.get(84..88)? != b"ATTR" {
+            return None;
+        }
+        let mut at = 120;
+        for _ in 0..num(118, 2)? {
+            let len = num(at + 10, 1)?;
+            if x.get(at + 11..at + 11 + len)? != b"com.apple.provenance\0" {
+                return None;
+            }
+            at = (at + 11 + len).next_multiple_of(4);
+        }
+        Some((n.parent, name.to_vec()))
+    }
+    #[cfg(target_os = "linux")]
+    fn name<'a>(&self, _dir: INodeNo, name: &'a OsStr) -> Cow<'a, [u8]> {
+        name.as_bytes().into()
+    }
     fn attr(&self, i: u32, n: &Node) -> FileAttr {
         Self::attr_of(&self.d, self.uid, self.gid, i, n)
     }
@@ -149,15 +205,23 @@ impl Filesystem for Attic {
         let _ = c.set_max_readahead(1 << 20);
         let _ = c.set_max_write(1 << 20);
         let _ = c.set_max_background(256);
-        for f in [InitFlags::FUSE_DO_READDIRPLUS, InitFlags::FUSE_PARALLEL_DIROPS, InitFlags::FUSE_CACHE_SYMLINKS, InitFlags::FUSE_ASYNC_READ, InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP] {
+        let _ = c.add_capabilities(InitFlags::FUSE_ASYNC_READ);
+        #[cfg(target_os = "macos")]
+        let _ = c.add_capabilities(InitFlags::FUSE_RENAME_EXCL);
+        #[cfg(target_os = "linux")]
+        for f in [InitFlags::FUSE_DO_READDIRPLUS, InitFlags::FUSE_PARALLEL_DIROPS, InitFlags::FUSE_CACHE_SYMLINKS, InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP] {
             let _ = c.add_capabilities(f);
         }
-        self.direct_ok = c.add_capabilities(InitFlags::FUSE_PASSTHROUGH).is_ok() && c.set_max_stack_depth(1).is_ok();
+        #[cfg(target_os = "linux")]
+        {
+            self.direct_ok = c.add_capabilities(InitFlags::FUSE_PASSTHROUGH).is_ok() && c.set_max_stack_depth(1).is_ok();
+        }
         Ok(())
     }
     fn lookup(&self, _r: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let name = self.name(parent, name);
         let t = self.d.tree.read().unwrap();
-        match t.lookup(id(parent), name.as_bytes()) {
+        match t.lookup(id(parent), &name) {
             Some(e) => {
                 let (a, g) = self.found(&t, t.file(e));
                 reply.entry(&FOREVER, &a, g)
@@ -222,34 +286,43 @@ impl Filesystem for Attic {
             FileType::Socket => libc::S_IFSOCK,
             _ => return reply.error(Errno::EPERM),
         };
-        self.entry(self.d.make(id(parent), name.as_bytes(), kind as u16 | mode.bits() & !umask.bits() & 0o7777, &[]), reply);
+        self.entry(self.d.make(id(parent), &self.name(parent, name), kind as u16 | mode.bits() & !umask.bits() & 0o7777, &[]), reply);
     }
     fn mkdir(&self, _r: &Request, parent: INodeNo, name: &OsStr, mode: Mode, umask: Mode, _o: Owner, _s: &[SecurityContext<'_>], reply: ReplyEntry) {
-        self.entry(self.d.make(id(parent), name.as_bytes(), libc::S_IFDIR as u16 | mode.bits() & !umask.bits() & 0o7777, &[]), reply);
+        self.entry(self.d.make(id(parent), &self.name(parent, name), libc::S_IFDIR as u16 | mode.bits() & !umask.bits() & 0o7777, &[]), reply);
     }
     fn symlink(&self, _r: &Request, parent: INodeNo, name: &OsStr, target: &Path, _o: Owner, _s: &[SecurityContext<'_>], reply: ReplyEntry) {
-        self.entry(self.d.make(id(parent), name.as_bytes(), libc::S_IFLNK as u16 | 0o777, target.as_os_str().as_bytes()), reply);
+        self.entry(self.d.make(id(parent), &self.name(parent, name), libc::S_IFLNK as u16 | 0o777, target.as_os_str().as_bytes()), reply);
     }
     fn link(&self, _r: &Request, ino: INodeNo, to: INodeNo, new: &OsStr, reply: ReplyEntry) {
-        self.entry(self.d.link(id(ino), id(to), new.as_bytes()).map(|_| id(ino)), reply);
+        self.entry(self.d.link(id(ino), id(to), &self.name(to, new)).map(|_| id(ino)), reply);
     }
     fn unlink(&self, _r: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        Self::empty(self.d.remove(id(parent), name.as_bytes(), false), reply);
+        Self::empty(self.d.remove(id(parent), &self.name(parent, name), false), reply);
     }
     fn rmdir(&self, _r: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        Self::empty(self.d.remove(id(parent), name.as_bytes(), true), reply);
+        Self::empty(self.d.remove(id(parent), &self.name(parent, name), true), reply);
     }
     fn rename(&self, _r: &Request, parent: INodeNo, name: &OsStr, to: INodeNo, new: &OsStr, flags: RenameFlags, _o: Option<Owner>, reply: ReplyEmpty) {
-        if flags.contains(RenameFlags::RENAME_WHITEOUT) {
+        #[cfg(target_os = "linux")]
+        let (keep, swap, other) = (RenameFlags::RENAME_NOREPLACE, RenameFlags::RENAME_EXCHANGE, RenameFlags::RENAME_WHITEOUT);
+        #[cfg(target_os = "macos")]
+        let (keep, swap, other) = (RenameFlags::RENAME_EXCL, RenameFlags::RENAME_SWAP, !RenameFlags::all());
+        if flags.intersects(other) {
             return reply.error(Errno::EINVAL);
         }
-        let (keep, swap) = (flags.contains(RenameFlags::RENAME_NOREPLACE), flags.contains(RenameFlags::RENAME_EXCHANGE));
-        Self::empty(self.d.rename(id(parent), name.as_bytes(), id(to), new.as_bytes(), keep, swap), reply);
+        let (keep, swap) = (flags.contains(keep), flags.contains(swap));
+        Self::empty(self.d.rename(id(parent), &self.name(parent, name), id(to), &self.name(to, new), keep, swap), reply);
     }
     fn opendir(&self, _r: &Request, ino: INodeNo, _f: OpenFlags, reply: ReplyOpen) {
         // The listing as it is now, so that deleting files while going through a folder skips nothing.
         match self.d.walk(id(ino)) {
-            Ok(kids) => reply.opened(FileHandle(Box::into_raw(Box::new(kids)) as u64), FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE),
+            #[cfg_attr(target_os = "linux", expect(unused_mut))]
+            Ok(mut kids) => {
+                #[cfg(target_os = "macos")]
+                kids.sort_unstable(); // see readdir
+                reply.opened(FileHandle(Box::into_raw(Box::new(kids)) as u64), FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE)
+            }
             Err(x) => reply.error(no(x)),
         }
     }
@@ -284,15 +357,19 @@ impl Filesystem for Attic {
     fn readdir(&self, _r: &Request, ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
         let kids = unsafe { &*(fh.0 as *const Vec<u32>) };
         let t = self.d.tree.read().unwrap();
-        for k in offset..kids.len() as u64 {
-            if let Some((n, x, name)) = self.d.step(&t, id(ino), kids, k as usize) && reply.add(INodeNo(n as u64 + 1), k + 1, self.attr(n, &x).kind, OsStr::from_bytes(&name)) {
+        // macOS may read on through another opendir, so there a place in the listing is an entry's number, which means the same in each.
+        let mac = cfg!(target_os = "macos");
+        let from = if mac { kids.partition_point(|&e| (e as u64) < offset) as u64 } else { offset };
+        for k in from..kids.len() as u64 {
+            let next = if mac { kids[k as usize] as u64 } else { k } + 1;
+            if let Some((n, x, name)) = self.d.step(&t, id(ino), kids, k as usize) && reply.add(INodeNo(n as u64 + 1), next, self.attr(n, &x).kind, OsStr::from_bytes(&name)) {
                 break;
             }
         }
         reply.ok();
     }
     fn create(&self, _r: &Request, parent: INodeNo, name: &OsStr, mode: Mode, umask: Mode, _f: OpenFlags, _k: bool, _o: Owner, _s: &[SecurityContext<'_>], reply: ReplyCreate) {
-        let r = self.d.make(id(parent), name.as_bytes(), libc::S_IFREG as u16 | mode.bits() & !umask.bits() & 0o7777, &[]).and_then(|i| self.d.opened(i).map(|_| i));
+        let r = self.d.make(id(parent), &self.name(parent, name), libc::S_IFREG as u16 | mode.bits() & !umask.bits() & 0o7777, &[]).and_then(|i| self.d.opened(i).map(|_| i));
         match r {
             Ok(i) => {
                 self.opened.lock().unwrap().entry(i).or_default().normal += 1;
@@ -334,6 +411,13 @@ impl Filesystem for Attic {
                 if o.normal + o.direct == 0 {
                     m.remove(&i);
                 }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let last = !self.opened.lock().unwrap().contains_key(&i);
+            if last && let Some((dir, name)) = self.trifle(i) {
+                let _ = self.d.remove(dir, &name, false);
             }
         }
         self.d.closed(i);
@@ -380,6 +464,7 @@ impl Filesystem for Attic {
         }
     }
     fn fallocate(&self, _r: &Request, ino: INodeNo, _fh: FileHandle, offset: u64, length: u64, mode: FallocateFlags, reply: ReplyEmpty) {
+        #[cfg(target_os = "linux")]
         if mode == FallocateFlags::FALLOC_FL_KEEP_SIZE {
             return reply.ok(); // space is only taken when something is written
         }
@@ -392,8 +477,21 @@ impl Filesystem for Attic {
             Self::empty(if grow { d.resize_wait(i, end).await } else { Ok(()) }, reply)
         });
     }
+    /// Linux releases a file right after the last close. macOS may take its time.
+    #[cfg(target_os = "macos")]
+    fn flush(&self, _r: &Request, ino: INodeNo, _fh: FileHandle, _l: LockOwner, reply: ReplyEmpty) {
+        let (d, i) = (self.d.clone(), id(ino));
+        if self.trifle(i).is_some() {
+            return reply.ok();
+        }
+        self.rt.spawn_blocking(move || Self::empty(d.settle(i), reply));
+    }
     fn fsync(&self, _r: &Request, ino: INodeNo, _fh: FileHandle, _d: bool, reply: ReplyEmpty) {
         let (d, i) = (self.d.clone(), id(ino));
+        #[cfg(target_os = "macos")]
+        if self.trifle(i).is_some() {
+            return reply.ok();
+        }
         self.rt.spawn_blocking(move || Self::empty(d.fsync(i), reply));
     }
     fn fsyncdir(&self, _r: &Request, _i: INodeNo, _fh: FileHandle, _d: bool, reply: ReplyEmpty) {
@@ -407,8 +505,9 @@ impl Filesystem for Attic {
     fn statfs(&self, _r: &Request, _i: INodeNo, reply: ReplyStatfs) {
         let t = self.d.tree.read().unwrap();
         let (used, items) = (t.list.units.load(Relaxed).max(0) as u64, t.list.items.load(Relaxed).max(0) as u64);
-        let free = 1u64 << 30; // the bucket has no size limit, so show 4 TB free
-        reply.statfs(used + free, free, free, items, 1 << 30, 4096, 255, 4096);
+        // The bucket has no size limit, so show 4 TB free. macOS counts in 32 bits for many programs, and from 2 TB they see a full drive.
+        let (free, all) = if cfg!(target_os = "macos") { (1u64 << 28, items + (1 << 30)) } else { (1 << 30, items) };
+        reply.statfs(used + free, free, free, all, 1 << 30, 4096, 255, 4096);
     }
 }
 
@@ -430,6 +529,7 @@ impl log::Log for Stderr {
 /// Linux lets a drive like this one have only a hundredth of the usual amount of written data in memory. A program
 /// that writes through mapped memory, such as a linker, then has the same half finished pages sent again and again.
 /// This gives the drive as much as any disk has. Only root may do so; without it the drive is just slower at this.
+#[cfg(target_os = "linux")]
 fn allow_dirty(dir: std::path::PathBuf) {
     std::thread::spawn(move || for _ in 0..200 {
         std::thread::sleep(Duration::from_millis(50));
@@ -447,9 +547,25 @@ fn allow_dirty(dir: std::path::PathBuf) {
     });
 }
 /// Has the kernel hand over what programs wrote through mapped memory. Works only while the drive is running.
+#[cfg(target_os = "linux")]
 fn write_back(dir: &Path) -> io::Result<()> {
     let f = std::fs::File::open(dir)?;
     if unsafe { libc::syncfs(std::os::fd::AsRawFd::as_raw_fd(&f)) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+/// Set once the drive is mounted.
+#[cfg(target_os = "macos")]
+static MOUNTED: std::sync::Mutex<Option<SessionUnmounter>> = std::sync::Mutex::new(None);
+/// Takes the drive away, and answers macOS until it is done with that. After an unmount by anyone else the answers end
+/// as soon as the drive is gone from the list of mounts, and macOS may then wait minutes for the last of them.
+/// When a file is in use the drive stays, but what programs wrote is here afterwards.
+#[cfg(target_os = "macos")]
+fn unmount(dir: &Path) -> io::Result<()> {
+    let r = MOUNTED.lock().unwrap().as_mut().map_or(Ok(()), |m| m.unmount());
+    if r.is_err() && let Err(x) = os::write_back(dir) {
+        eprintln!("the last changes may not have arrived: {x}");
+    }
+    r
 }
 
 /// Asks a running drive something through the socket in its cache folder.
@@ -481,6 +597,14 @@ fn listen(d: Arc<Drive>, cache: &Path, uid: u32, gid: u32, rt: tokio::runtime::H
                     std::thread::sleep(Duration::from_secs(5));
                 }
             }
+            #[cfg(target_os = "macos")]
+            if q == "unmount" {
+                let _ = match d.cache.mount.get().map_or(Ok(()), |m| unmount(m)) {
+                    Ok(()) => writeln!(s, "unmounted"),
+                    Err(x) => writeln!(s, "not unmounted: {x}"),
+                };
+                return;
+            }
             let line = rt.block_on(d.store.reachable());
             let _ = s.write_all(d.status(line).as_bytes());
         });
@@ -489,14 +613,7 @@ fn listen(d: Arc<Drive>, cache: &Path, uid: u32, gid: u32, rt: tokio::runtime::H
 }
 
 fn main() -> io::Result<()> {
-    // Large buffers go back to the system as soon as they are free, and threads share their free memory.
-    unsafe {
-        libc::mallopt(libc::M_MMAP_THRESHOLD, 2 << 20);
-        libc::mallopt(libc::M_ARENA_MAX, 2);
-        // When memory is short, this program must not wait for data that only it can write. The threads started
-        // from here on have it too. It needs root, and is not worth a word without.
-        libc::prctl(57 /* PR_SET_IO_FLUSHER */, 1, 0, 0, 0);
-    }
+    os::tune_memory();
     let _ = log::set_logger(&Stderr).map(|_| log::set_max_level(log::LevelFilter::Warn));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(3).enable_all().build()?;
@@ -504,6 +621,8 @@ fn main() -> io::Result<()> {
         ["pack", src, url] => rt.block_on(pack::pack(Path::new(src), Arc::new(store::Store::new(url)?))),
         ["status", cache] => ask(cache, "status"),
         ["sync", cache] => ask(cache, "sync"),
+        #[cfg(target_os = "macos")]
+        ["unmount", cache] => ask(cache, "unmount"),
         ["mount", url, dir, cache, budget_mb, ref opts @ ..] => {
             let t = Instant::now();
             let store = Arc::new(store::Store::new(url)?);
@@ -562,13 +681,19 @@ fn main() -> io::Result<()> {
             // At shutdown the drive may still be in use, so that it cannot be unmounted first.
             let last = d.clone();
             let at = std::fs::canonicalize(dir)?;
+            #[cfg(target_os = "linux")]
             allow_dirty(at.clone());
             rt.spawn(async move {
                 use tokio::signal::unix::{SignalKind, signal};
                 let (Ok(mut a), Ok(mut b)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else { return };
                 tokio::select! { _ = a.recv() => {}, _ = b.recv() => {} }
-                let back = tokio::task::spawn_blocking(move || write_back(&at));
-                if !matches!(tokio::time::timeout(Duration::from_secs(20), back).await, Ok(Ok(Ok(())))) {
+                // When the drive could be taken away, the mount below ends, and with it this program.
+                #[cfg(target_os = "macos")]
+                if tokio::task::spawn_blocking(move || unmount(&at).inspect_err(|x| eprintln!("could not unmount: {x}")).is_ok()).await.unwrap_or(false) {
+                    return;
+                }
+                #[cfg(target_os = "linux")]
+                if !matches!(tokio::time::timeout(Duration::from_secs(20), tokio::task::spawn_blocking(move || write_back(&at))).await, Ok(Ok(Ok(())))) {
                     eprintln!("could not get everything that programs still had in memory");
                 }
                 let r = tokio::task::spawn_blocking(move || last.stop()).await;
@@ -590,12 +715,30 @@ fn main() -> io::Result<()> {
             }
             let fs = Attic { d: d.clone(), rt: rt.handle().clone(), uid: me, gid: group, direct_ok: false, opened: Default::default() };
             let mut c = Config::default();
-            c.mount_options = vec![MountOption::RW, MountOption::FSName("attic".into()), MountOption::Subtype("attic".into()), MountOption::DefaultPermissions, MountOption::NoSuid, MountOption::NoDev];
+            c.mount_options = vec![MountOption::RW, MountOption::FSName("attic".into()), MountOption::NoSuid, MountOption::NoDev];
+            #[cfg(target_os = "linux")]
+            c.mount_options.extend([MountOption::Subtype("attic".into()), MountOption::DefaultPermissions]);
+            #[cfg(target_os = "macos")]
+            {
+                // If this program dies, the mount must go too.
+                #[cfg(feature = "nfs")]
+                if !opts.iter().any(|o| *o == "o=nowatcher") {
+                    c.mount_options.push(MountOption::AutoUnmount);
+                }
+                #[cfg(not(feature = "nfs"))]
+                c.mount_options.push(MountOption::CUSTOM("volname=Attic".into()));
+                c.mount_options.extend(opts.iter().filter_map(|o| o.strip_prefix("o=")).filter(|o| *o != "nowatcher").flat_map(|o| o.split(',')).map(|o| MountOption::CUSTOM(o.into())));
+            }
             c.acl = if uid == 0 { SessionACL::All } else { SessionACL::Owner };
             c.n_threads = Some(4);
-            c.clone_fd = true;
+            c.clone_fd = cfg!(target_os = "linux");
             let _ = d.cache.mount.set(std::fs::canonicalize(dir)?);
-            fuser::mount(fs, dir, &c)?;
+            let mut s = Session::new(fs, dir, &c)?;
+            #[cfg(target_os = "macos")]
+            MOUNTED.lock().unwrap().replace(s.unmount_callable());
+            #[cfg(target_os = "linux")]
+            let _ = &mut s;
+            s.run()?;
             // Let an upload under way finish, but do not hold up a shutdown for it.
             let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), d.sending.lock()).await.map(|_| ()) });
             d.stop()?;
@@ -605,6 +748,8 @@ fn main() -> io::Result<()> {
         }
         _ => {
             eprintln!("attic pack <folder> <bucket url>\nattic mount <bucket url> <mount point> <cache folder> <cache MB> [list=<MB of memory for the list of files>] [nolearn]\nattic status <cache folder>\nattic sync <cache folder>");
+            #[cfg(target_os = "macos")]
+            eprintln!("attic unmount <cache folder>\nAfter the cache size of attic mount: o=<option>[,<option>...] for mount options of macOS. o=nowatcher keeps the mount when this program dies.");
             std::process::exit(2)
         }
     }
