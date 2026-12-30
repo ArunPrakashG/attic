@@ -2,6 +2,8 @@
 name = "attic"
 version = "0.1.0"
 edition = "2024"
+license = "AGPL-3.0-only"
+repository = "https://github.com/ArunPrakashG/attic"
 
 [dependencies]
 bytes = "1.12.2"

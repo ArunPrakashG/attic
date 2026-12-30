@@ -11,6 +11,9 @@ pub const BLOCK: u64 = 1 << 20;
 /// Files up to this size are packed together; larger ones get blocks of their own.
 pub const SMALL_MAX: u64 = 512 << 10;
 pub const NONE: u32 = u32::MAX;
+/// The mode of a further name of a file (a hard link). Such an entry has a name and a folder, and `first` is the
+/// number of the file. Device files have this type elsewhere; a drive never holds one.
+pub const LINK: u16 = libc::S_IFCHR as u16;
 /// Marks a file with blocks of its own, in the field that otherwise says where in its block a small file starts.
 const LARGE: u32 = u32::MAX;
 pub const ROOT: u32 = 0;
@@ -34,6 +37,9 @@ impl Node {
     }
     pub fn is_dir(&self) -> bool {
         self.kind() == libc::S_IFDIR
+    }
+    pub fn is_link(&self) -> bool {
+        self.mode == LINK
     }
     pub fn is_large(&self) -> bool {
         self.aux == LARGE && self.kind() == libc::S_IFREG
@@ -78,8 +84,13 @@ impl Tree {
     pub fn is_dir(&self, id: u32) -> bool {
         self.get(id).is_some_and(|n| n.is_dir())
     }
+    /// The entry with this name. For a further name of a file it is not the file itself.
     pub fn lookup(&self, dir: u32, name: &[u8]) -> Option<u32> {
         self.list.lookup(dir, name)
+    }
+    /// The file that an entry stands for.
+    pub fn file(&self, entry: u32) -> u32 {
+        self.get(entry).filter(|n| n.is_link()).map_or(entry, |n| n.first)
     }
     /// Changes a file without noting it anywhere yet; save() does that.
     pub fn change(&self, id: u32, f: impl FnOnce(&mut Node)) {
@@ -201,6 +212,7 @@ const SYNC: u8 = 12;
 const BOOT: u8 = 13;
 const DATA: u8 = 14;
 const SAVED: u8 = 15;
+const UPTO: u8 = 18;
 // In the bucket too:
 const CUTS: u8 = 16;
 const PART: u8 = 17;
@@ -230,6 +242,8 @@ pub enum Rec<'a> {
     /// The same, but content written since the last Sync is in the Data records.
     Saved,
     Data { b: u32, at: u32, data: &'a [u8] },
+    /// Follows Sync or Saved: the mark speaks only of what is before this place in the journal.
+    Upto(u64),
     Boot(u128),
 }
 
@@ -262,6 +276,7 @@ impl Rec<'_> {
             Rec::Cut => w(CUT, &[]),
             Rec::Sent => w(SENT, &[]),
             Rec::Sync => w(SYNC, &[]),
+            Rec::Upto(p) => w(UPTO, &[p as u32, (p >> 32) as u32]),
             Rec::Boot(x) => w(BOOT, &[x as u32, (x >> 32) as u32, (x >> 64) as u32, (x >> 96) as u32]),
         }
     }
@@ -273,7 +288,7 @@ impl Rec<'_> {
         while p < data.len() {
             let tag = data[p];
             p += 1;
-            let words = match tag { NODE => 4, DEAD | DIRTY | HERE | GONE => 1, RUN | BOOT => 4, LOC | COUNT | PART => 5, SEG => 2, DATA => 3, CUTS => 9, CUT | SENT | SYNC | SAVED => 0, _ => return Err(bad()) };
+            let words = match tag { NODE => 4, DEAD | DIRTY | HERE | GONE => 1, RUN | BOOT => 4, UPTO => 2, LOC | COUNT | PART => 5, SEG => 2, DATA => 3, CUTS => 9, CUT | SENT | SYNC | SAVED => 0, _ => return Err(bad()) };
             let s = data.get(p..p + words * 4).ok_or_else(bad)?;
             p += words * 4;
             let w = |i: usize| u32::from_le_bytes(s[i * 4..i * 4 + 4].try_into().unwrap());
@@ -306,6 +321,7 @@ impl Rec<'_> {
                 SENT => Rec::Sent,
                 SYNC => Rec::Sync,
                 SAVED => Rec::Saved,
+                UPTO => Rec::Upto(w(0) as u64 | (w(1) as u64) << 32),
                 DATA => {
                     let data = data.get(p..p + w(2) as usize).ok_or_else(bad)?;
                     p += data.len();

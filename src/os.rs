@@ -21,6 +21,9 @@ mod this {
         unsafe {
             libc::mallopt(libc::M_MMAP_THRESHOLD, 2 << 20);
             libc::mallopt(libc::M_ARENA_MAX, 2);
+            // When memory is short, this program must not wait for data that only it can write. The threads started
+            // from here on have it too. It needs root, and is not worth a word without.
+            libc::prctl(57 /* PR_SET_IO_FLUSHER */, 1, 0, 0, 0);
         }
     }
     pub fn give_back_memory() {
@@ -35,6 +38,22 @@ mod this {
         unsafe {
             libc::fallocate(f.as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, pos as i64, len as i64);
         }
+    }
+    /// Copies a stretch to the same place in another file. The file system may let both share it.
+    pub fn copy(from: &File, to: &File, mut at: i64, end: i64) -> io::Result<()> {
+        while at < end {
+            let mut out = at;
+            match unsafe { libc::copy_file_range(from.as_raw_fd(), &mut at, to.as_raw_fd(), &mut out, (end - at) as usize, 0) } {
+                0 => break,
+                n if n < 0 => return Err(io::Error::last_os_error()),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    /// btrfs can mark a file as not worth compressing once a part of it did not shrink. This takes the mark off for good.
+    pub fn keep_compressing(f: &File) {
+        unsafe { libc::fsetxattr(f.as_raw_fd(), c"btrfs.compression".as_ptr(), b"zstd".as_ptr().cast(), 4, 0) };
     }
     /// Nothing to do: only what is written takes space.
     pub fn keep_sparse(_f: &File) {}
@@ -103,6 +122,14 @@ mod this {
             }
         }
     }
+    /// Copies a stretch to the same place in another file.
+    pub fn copy(from: &File, to: &File, at: i64, end: i64) -> io::Result<()> {
+        let mut b = vec![0; (end - at).max(0) as usize];
+        from.read_exact_at(&mut b, at as u64)?;
+        to.write_all_at(&b, at as u64)
+    }
+    /// APFS does not compress what programs write.
+    pub fn keep_compressing(_f: &File) {}
     /// APFS fills a gap of up to 16 MB before new content at the end of a file, as soon as the file is synced. The
     /// cache would then take far more space than it counts. A hole that was made on purpose stays one.
     pub fn keep_sparse(f: &File) {

@@ -7,6 +7,7 @@ mod os;
 mod pack;
 mod store;
 mod tree;
+mod weight;
 
 use lock::Mutex;
 use drive::Drive;
@@ -56,12 +57,25 @@ fn no(x: i32) -> Errno {
 }
 /// macOS does not say who asks. Spotlight stays away by itself, because the mount is not one to browse.
 #[cfg(target_os = "macos")]
-fn uninvited(_r: &Request) -> bool {
+fn uninvited(_pid: u32) -> bool {
     false
 }
 #[cfg(target_os = "linux")]
-fn uninvited(r: &Request) -> bool {
-    std::fs::read_to_string(format!("/proc/{}/comm", r.pid())).is_ok_and(|c| UNINVITED.contains(&c.trim_end()))
+fn uninvited(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| UNINVITED.contains(&c.trim_end()))
+}
+#[cfg(target_os = "macos")]
+fn previews(_pid: u32, _f: OpenFlags) -> bool {
+    false
+}
+/// The file manager Folio makes a preview: it reads whole pictures, but only of the files on the screen, so the next
+/// ones are not wanted. It copies from the same kind of thread, but opens the file in another way for that.
+#[cfg(target_os = "linux")]
+fn previews(pid: u32, f: OpenFlags) -> bool {
+    let of = |pid: &str, what: &str| std::fs::read_to_string(format!("/proc/{pid}/{what}")).unwrap_or_default();
+    let s = of(&pid.to_string(), "status");
+    let main = s.lines().find_map(|l| l.strip_prefix("Tgid:")).unwrap_or_default().trim();
+    f.0 & libc::O_NONBLOCK == 0 && s.starts_with("Name:\tThread (pooled)") && of(main, "comm").trim_end() == "folio"
 }
 
 impl Attic {
@@ -108,6 +122,9 @@ impl Attic {
         name.as_bytes().into()
     }
     fn attr(&self, i: u32, n: &Node) -> FileAttr {
+        Self::attr_of(&self.d, self.uid, self.gid, i, n)
+    }
+    fn attr_of(d: &Drive, uid: u32, gid: u32, i: u32, n: &Node) -> FileAttr {
         let t = UNIX_EPOCH + Duration::from_nanos(n.mtime.max(0) as u64);
         FileAttr {
             ino: INodeNo(i as u64 + 1), size: n.size, blocks: n.size.div_ceil(512),
@@ -119,7 +136,8 @@ impl Attic {
                 libc::S_IFSOCK => FileType::Socket,
                 _ => FileType::RegularFile,
             },
-            perm: n.mode & 0o7777, nlink: (n.parent != NONE) as u32, uid: self.uid, gid: self.gid, rdev: 0, blksize: 1 << 17, flags: 0,
+            nlink: if n.parent == NONE { 0 } else if n.is_dir() { 1 } else { d.cache.list.names(i) },
+            perm: n.mode & 0o7777, uid, gid, rdev: 0, blksize: 1 << 17, flags: 0,
         }
     }
     fn found(&self, t: &Tree, i: u32) -> (FileAttr, Generation) {
@@ -161,9 +179,10 @@ impl Attic {
                 let all = {
                     let _g = c.guard.read().unwrap();
                     let t = self.d.tree.read().unwrap();
-                    (0..n.size.div_ceil(BLOCK) as u32).all(|k| t.block(n, k).is_some_and(|b| c.present(b)))
+                    // The drive does not see the reads that follow, so this counts as the use of the whole file.
+                    (0..n.size.div_ceil(BLOCK) as u32).all(|k| t.block(n, k).is_some_and(|b| c.present(b) && c.used(b)))
                 };
-                if all && let Ok(f) = c.file(n.first) && f.set_len(n.size).is_ok() {
+                if all && let Ok(f) = c.file(n.first) && f.set_len(n.size).is_ok() && c.show(n.first, &f).is_ok() {
                     o.backing = reply.open_backing(&*f).map_err(|x| eprintln!("direct reads are off: {x}")).ok().map(Arc::new);
                 }
                 if o.backing.is_none() {
@@ -203,8 +222,8 @@ impl Filesystem for Attic {
         let name = self.name(parent, name);
         let t = self.d.tree.read().unwrap();
         match t.lookup(id(parent), &name) {
-            Some(i) => {
-                let (a, g) = self.found(&t, i);
+            Some(e) => {
+                let (a, g) = self.found(&t, t.file(e));
                 reply.entry(&FOREVER, &a, g)
             }
             None => {
@@ -229,7 +248,7 @@ impl Filesystem for Attic {
             TimeOrNow::Now => tree::now(),
             TimeOrNow::SpecificTime(t) => t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64),
         });
-        let (d, uid, gid) = (self.d.clone(), self.uid, self.gid);
+        let (d, a, uid, gid) = (self.d.clone(), self.d.clone(), self.uid, self.gid);
         let rest = move |d: &Drive| {
             if s.mode.is_some() || mtime.is_some() {
                 d.set(i, s.mode.map(|m| m.bits()), mtime)?;
@@ -237,7 +256,7 @@ impl Filesystem for Attic {
             d.node(i)
         };
         let answer = move |r: Result<Node, i32>, reply: ReplyAttr| match r {
-            Ok(n) => reply.attr(&FOREVER, &Attic::plain_attr(uid, gid, i, &n)),
+            Ok(n) => reply.attr(&FOREVER, &Attic::attr_of(&a, uid, gid, i, &n)),
             Err(x) => reply.error(no(x)),
         };
         match s.size.map_or(Ok(true), |z| self.d.resize(i, z)) {
@@ -275,6 +294,9 @@ impl Filesystem for Attic {
     fn symlink(&self, _r: &Request, parent: INodeNo, name: &OsStr, target: &Path, _o: Owner, _s: &[SecurityContext<'_>], reply: ReplyEntry) {
         self.entry(self.d.make(id(parent), &self.name(parent, name), libc::S_IFLNK as u16 | 0o777, target.as_os_str().as_bytes()), reply);
     }
+    fn link(&self, _r: &Request, ino: INodeNo, to: INodeNo, new: &OsStr, reply: ReplyEntry) {
+        self.entry(self.d.link(id(ino), id(to), &self.name(to, new)).map(|_| id(ino)), reply);
+    }
     fn unlink(&self, _r: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         Self::empty(self.d.remove(id(parent), &self.name(parent, name), false), reply);
     }
@@ -294,19 +316,20 @@ impl Filesystem for Attic {
     }
     fn opendir(&self, _r: &Request, ino: INodeNo, _f: OpenFlags, reply: ReplyOpen) {
         // The listing as it is now, so that deleting files while going through a folder skips nothing.
-        let t = self.d.tree.read().unwrap();
-        if !t.is_dir(id(ino)) {
-            return reply.error(Errno::ENOENT);
+        match self.d.walk(id(ino)) {
+            #[cfg_attr(target_os = "linux", expect(unused_mut))]
+            Ok(mut kids) => {
+                #[cfg(target_os = "macos")]
+                kids.sort_unstable(); // see readdir
+                reply.opened(FileHandle(Box::into_raw(Box::new(kids)) as u64), FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE)
+            }
+            Err(x) => reply.error(no(x)),
         }
-        #[cfg_attr(target_os = "linux", expect(unused_mut))]
-        let mut kids = t.list.kids(id(ino));
-        #[cfg(target_os = "macos")]
-        kids.sort_unstable(); // see readdir
-        reply.opened(FileHandle(Box::into_raw(Box::new(kids)) as u64), FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE)
     }
     fn releasedir(&self, _r: &Request, _i: INodeNo, fh: FileHandle, _f: OpenFlags, reply: ReplyEmpty) {
         // Made by into_raw in opendir, and released exactly once.
         drop(unsafe { Box::from_raw(fh.0 as *mut Vec<u32>) });
+        self.d.walked();
         reply.ok();
     }
     fn readdirplus(&self, _r: &Request, ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectoryPlus) {
@@ -320,9 +343,9 @@ impl Filesystem for Attic {
                     let up = t.get(i).map(|d| d.parent).filter(|&p| p != NONE).unwrap_or(i);
                     (up, t.get(up).unwrap_or_default(), b"..".to_vec())
                 }
-                _ => match t.row(kids[k as usize - 2]) {
-                    Some((n, name)) if n.parent == i => (kids[k as usize - 2], n, name),
-                    _ => continue, // gone since the folder was opened
+                _ => match self.d.step(&t, i, kids, k as usize - 2) {
+                    Some(x) => x,
+                    None => continue, // gone since the folder was opened
                 }
             };
             if reply.add(k + 1, OsStr::from_bytes(&name), &FOREVER, &self.attr(id, &n), Generation(0)) {
@@ -334,12 +357,12 @@ impl Filesystem for Attic {
     fn readdir(&self, _r: &Request, ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
         let kids = unsafe { &*(fh.0 as *const Vec<u32>) };
         let t = self.d.tree.read().unwrap();
-        // macOS may read on through another opendir, so there a place in the listing is a file number, which means the same in each.
+        // macOS may read on through another opendir, so there a place in the listing is an entry's number, which means the same in each.
         let mac = cfg!(target_os = "macos");
-        let from = if mac { kids.partition_point(|&n| (n as u64) < offset) as u64 } else { offset };
+        let from = if mac { kids.partition_point(|&e| (e as u64) < offset) as u64 } else { offset };
         for k in from..kids.len() as u64 {
-            let n = kids[k as usize];
-            if let Some((x, name)) = t.row(n) && x.parent == id(ino) && reply.add(INodeNo(n as u64 + 1), if mac { n as u64 } else { k } + 1, self.attr(n, &x).kind, OsStr::from_bytes(&name)) {
+            let next = if mac { kids[k as usize] as u64 } else { k } + 1;
+            if let Some((n, x, name)) = self.d.step(&t, id(ino), kids, k as usize) && reply.add(INodeNo(n as u64 + 1), next, self.attr(n, &x).kind, OsStr::from_bytes(&name)) {
                 break;
             }
         }
@@ -363,8 +386,12 @@ impl Filesystem for Attic {
             Err(x) => return reply.error(no(x)),
         };
         // The content of a small file is wanted right after the open, so start now.
-        if n.is_packed() && (self.d.cache.present(n.first) || !uninvited(r)) {
+        if n.is_packed() && (self.d.cache.present(n.first) || !uninvited(r.pid())) {
             self.d.cache.touch(n.first, n.aux, n.aux + n.size as u32);
+        }
+        if n.is_large() && f.acc_mode() == OpenAccMode::O_RDONLY {
+            let (d, pid) = (self.d.clone(), r.pid());
+            self.rt.spawn_blocking(move || d.stroll(i, || !uninvited(pid) && !previews(pid, f)));
         }
         let (fh, flags, direct) = self.begin(i, &n, f.acc_mode() != OpenAccMode::O_RDONLY, &reply);
         match direct {
@@ -398,7 +425,7 @@ impl Filesystem for Attic {
     }
     fn read(&self, r: &Request, ino: INodeNo, _fh: FileHandle, off: u64, size: u32, _f: OpenFlags, _l: Option<LockOwner>, reply: ReplyData) {
         let i = id(ino);
-        match self.d.read(i, off, size as usize, Some(&|| !uninvited(r))) {
+        match self.d.read(i, off, size as usize, Some(&|| !uninvited(r.pid()))) {
             Ok(Some(v)) => reply.data(&v),
             Err(x) => reply.error(no(x)),
             Ok(None) => {
@@ -484,14 +511,6 @@ impl Filesystem for Attic {
     }
 }
 
-impl Attic {
-    fn plain_attr(uid: u32, gid: u32, i: u32, n: &Node) -> FileAttr {
-        let t = UNIX_EPOCH + Duration::from_nanos(n.mtime.max(0) as u64);
-        let kind = if n.is_dir() { FileType::Directory } else if n.kind() == libc::S_IFLNK { FileType::Symlink } else { FileType::RegularFile };
-        FileAttr { ino: INodeNo(i as u64 + 1), size: n.size, blocks: n.size.div_ceil(512), atime: t, mtime: t, ctime: t, crtime: t, kind, perm: n.mode & 0o7777, nlink: 1, uid, gid, rdev: 0, blksize: 1 << 17, flags: 0 }
-    }
-}
-
 /// Prints warnings from the FUSE library, such as a reply the kernel did not accept.
 struct Stderr;
 impl log::Log for Stderr {
@@ -505,6 +524,33 @@ impl log::Log for Stderr {
         }
     }
     fn flush(&self) {}
+}
+
+/// Linux lets a drive like this one have only a hundredth of the usual amount of written data in memory. A program
+/// that writes through mapped memory, such as a linker, then has the same half finished pages sent again and again.
+/// This gives the drive as much as any disk has. Only root may do so; without it the drive is just slower at this.
+#[cfg(target_os = "linux")]
+fn allow_dirty(dir: std::path::PathBuf) {
+    std::thread::spawn(move || for _ in 0..200 {
+        std::thread::sleep(Duration::from_millis(50));
+        // Looking at the folder itself could wait for the drive, so its number comes from the table of mounts.
+        let Ok(all) = std::fs::read_to_string("/proc/self/mountinfo") else { return };
+        let want = dir.to_string_lossy().replace('\\', "\\134").replace(' ', "\\040").replace('\t', "\\011").replace('\n', "\\012");
+        let ours = all.lines().rev().find(|l| l.contains(" - fuse.attic ") && l.split(' ').nth(4) == Some(&want));
+        let Some(dev) = ours.and_then(|l| l.split(' ').nth(2)) else { continue };
+        for (what, to) in [("strict_limit", "0"), ("max_ratio", "100")] {
+            if let Err(x) = std::fs::write(format!("/sys/class/bdi/{dev}/{what}"), to) {
+                eprintln!("programs that write through mapped memory will be slower, {what}: {x}");
+            }
+        }
+        return;
+    });
+}
+/// Has the kernel hand over what programs wrote through mapped memory. Works only while the drive is running.
+#[cfg(target_os = "linux")]
+fn write_back(dir: &Path) -> io::Result<()> {
+    let f = std::fs::File::open(dir)?;
+    if unsafe { libc::syncfs(std::os::fd::AsRawFd::as_raw_fd(&f)) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 /// Asks a running drive something through the socket in its cache folder.
@@ -561,11 +607,24 @@ fn main() -> io::Result<()> {
             let (warm, c) = (store.clone(), d.cache.clone());
             rt.spawn(async move {
                 // Keep a few connections open while the drive is in use.
-                let mut seen = u64::MAX;
+                let (mut seen, mut filled) = (u64::MAX, u64::MAX);
                 loop {
                     let now = c.touches();
                     if now != seen {
                         warm.warm(8).await;
+                    } else if filled != now && c.unsent.load(Relaxed) <= c.resting.load(Relaxed) {
+                        // A quiet moment: what a big job pushed out comes back, until a program wants something.
+                        let mut all = true;
+                        for x in c.missing().chunks(4) {
+                            let want: Vec<_> = x.iter().map(|&b| (b, 0, cache::WHOLE)).collect();
+                            all = c.touches() == now && !c.full() && c.ensure(&want).await;
+                            if !all {
+                                break;
+                            }
+                        }
+                        if all {
+                            filled = now;
+                        }
                     }
                     seen = now;
                     tokio::time::sleep(Duration::from_secs(45)).await;
@@ -578,6 +637,7 @@ fn main() -> io::Result<()> {
                     let r = sender.send(false).await;
                     let r = match r { Ok(false) => match sender.tidy().await { Ok(()) => sender.shorten().await.map(|_| false), Err(x) => Err(x) }, r => r };
                     sender.cache.stuck.store(r.is_err(), Relaxed);
+                    sender.cache.trim(); // what was just sent may go now
                     wait = match r {
                         Ok(true) => 0,
                         Ok(false) => 1,
@@ -591,18 +651,25 @@ fn main() -> io::Result<()> {
             });
             let k = d.clone();
             std::thread::spawn(move || k.keep());
+            let k = d.clone();
+            std::thread::spawn(move || k.save());
             // At shutdown the drive may still be in use, so that it cannot be unmounted first.
             let last = d.clone();
-            #[cfg(target_os = "macos")]
-            let at = dir.to_string();
+            let at = std::fs::canonicalize(dir)?;
+            #[cfg(target_os = "linux")]
+            allow_dirty(at.clone());
             rt.spawn(async move {
                 use tokio::signal::unix::{SignalKind, signal};
                 let (Ok(mut a), Ok(mut b)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else { return };
                 tokio::select! { _ = a.recv() => {}, _ = b.recv() => {} }
                 // When the drive could be taken away, the mount below ends, and with it this program.
                 #[cfg(target_os = "macos")]
-                if tokio::task::spawn_blocking(move || os::unmount(Path::new(&at))).await.unwrap_or(false) {
+                if tokio::task::spawn_blocking(move || os::unmount(&at)).await.unwrap_or(false) {
                     return;
+                }
+                #[cfg(target_os = "linux")]
+                if !matches!(tokio::time::timeout(Duration::from_secs(20), tokio::task::spawn_blocking(move || write_back(&at))).await, Ok(Ok(Ok(())))) {
+                    eprintln!("could not get everything that programs still had in memory");
                 }
                 let r = tokio::task::spawn_blocking(move || last.stop()).await;
                 eprintln!("stopped by a signal: {r:?}");
@@ -640,12 +707,13 @@ fn main() -> io::Result<()> {
             c.acl = if uid == 0 { SessionACL::All } else { SessionACL::Owner };
             c.n_threads = Some(4);
             c.clone_fd = cfg!(target_os = "linux");
+            let _ = d.cache.mount.set(std::fs::canonicalize(dir)?);
             fuser::mount(fs, dir, &c)?;
             // Let an upload under way finish, but do not hold up a shutdown for it.
             let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), d.sending.lock()).await.map(|_| ()) });
             d.stop()?;
-            eprintln!("stopped: {} requests ({} asked twice), {} KB down, {} reads waited, {} pieces and {} blocks fetched, {} of them never used; {}",
-                store.gets.load(Relaxed), store.again.load(Relaxed), store.bytes.load(Relaxed) >> 10, d.cache.stalls.load(Relaxed), d.cache.pieces.load(Relaxed), d.cache.fetched.load(Relaxed), d.cache.unused(), d.status("end").replace('\n', ", "));
+            eprintln!("stopped: {} uploads ({} sent twice), {} requests ({} asked twice), {} KB down, {} reads waited, {} pieces and {} blocks fetched, {} of them never used; {}",
+                store.puts.load(Relaxed), store.puts_again.load(Relaxed), store.gets.load(Relaxed), store.again.load(Relaxed), store.bytes.load(Relaxed) >> 10, d.cache.stalls.load(Relaxed), d.cache.pieces.load(Relaxed), d.cache.fetched.load(Relaxed), d.cache.unused(), d.status("end").replace('\n', ", "));
             std::process::exit(0)
         }
         _ => {

@@ -12,11 +12,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering::*};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Semaphore, oneshot};
 
 const ABSENT: u8 = 0;
@@ -55,6 +55,12 @@ enum How {
     Maybe,
 }
 
+/// Uses of a block count as separate visits when they are this many seconds apart. What a job writes and reads
+/// again within minutes says nothing about whether anyone comes back to it.
+const APART: u64 = 1800;
+/// For how many of these times a block that was dropped is still worth bringing back: a week.
+const RECENT: u16 = 7 * 48;
+
 /// What this session knows about one block; where it is stored is in the list. All zeros is a valid, idle block.
 pub struct Block {
     stamp: AtomicU32,
@@ -70,6 +76,9 @@ pub struct Block {
     coming: AtomicU16,
     /// The pieces that programs read this session.
     read: AtomicU16,
+    /// The last visit by a program, in thirds of the time between two visits; 0 is never. And how many there were.
+    seen: AtomicU16,
+    visits: AtomicU8,
     state: AtomicU8,
     pub dirty: AtomicU8,
     used: AtomicU8,
@@ -83,9 +92,23 @@ struct Stream {
     cross: bool,
 }
 
+/// What programs lately read of one large file.
+#[derive(Clone, Copy)]
+struct Seen {
+    first: u32,
+    /// The pieces of its first block, how many blocks, and the last of them.
+    head: u16,
+    blocks: u32,
+    last: u32,
+}
+
 #[derive(Default)]
 struct Predict {
     streams: Vec<Stream>,
+    /// The large files read last, newest last.
+    seen: Vec<Seen>,
+    /// When someone who goes through a folder last looked only at the start of each file.
+    glance: Option<Instant>,
     /// The last read: block, start, end.
     prev: (u32, u32, u32),
     /// Blocks in the order of their first use, this session.
@@ -123,6 +146,10 @@ pub struct Cache {
     /// First uses in earlier sessions, newest session first.
     order: Vec<(u32, u16)>,
     clock: AtomicU32,
+    /// Blocks set aside for what someone came back to.
+    share: AtomicU32,
+    /// Seconds in a third of the time between two visits.
+    third: u64,
     began: Instant,
     /// Who waits for a block, and for which pieces of it.
     waiters: Mutex<HashMap<u32, Vec<(u32, oneshot::Sender<bool>)>>>,
@@ -131,6 +158,11 @@ pub struct Cache {
     pub guard: RwLock<()>,
     /// Files, by first block number, that the kernel reads directly.
     pub pinned: Mutex<HashSet<u32>>,
+    /// Files whose content the kernel was given at some time. A program can have such a file mapped long after it
+    /// closed it, so nothing may be punched out of these. They are dropped as a whole, and an old map keeps the old file.
+    shown: Mutex<HashSet<u32>>,
+    /// Where the drive is mounted.
+    pub mount: OnceLock<PathBuf>,
     prefetch_slots: Arc<Semaphore>,
     small_slots: Arc<Semaphore>,
     rt: tokio::runtime::Handle,
@@ -147,8 +179,17 @@ pub struct Cache {
     /// When the last one began, in milliseconds since the start.
     missed: AtomicU32,
     pub budget: u32,
-    /// The budget, or less while the disk is nearly full.
+    /// How many blocks may be here. More than the budget when they take less on the disk than their size, because
+    /// the file system compresses them; less than the budget while the disk is nearly full.
     pub limit: AtomicU32,
+    /// What may be used on the disk, in MB: the budget, or less while the disk is nearly full.
+    pub allowed: AtomicU32,
+    /// MB on the disk when that was last measured, and how many blocks there were.
+    weight: Mutex<Option<(u32, u32)>>,
+    /// Whether the file for small files was told to stay compressed.
+    squeezed: AtomicBool,
+    /// When to measure next, and until when.
+    weigh: Mutex<(Instant, Instant)>,
     /// The disk is so full that writers have to wait until something was dropped.
     low: AtomicBool,
     /// The last try to send something failed.
@@ -158,8 +199,11 @@ pub struct Cache {
     /// Blocks changed and not sent, and the changed blocks of large files that wait for the uploader.
     pub unsent: AtomicU32,
     pub waiting: Mutex<Vec<u32>>,
-    /// Blocks that arrived and are not in the journal yet.
-    arrived: Mutex<Vec<u32>>,
+    /// How many of these can be made again, and wait longer.
+    pub resting: AtomicU32,
+    /// Blocks that arrived and are not in the journal yet: a number for each arrival, and whether the content is on the disk.
+    arrived: Mutex<HashMap<u32, (u64, bool)>>,
+    arrivals: AtomicU64,
     written: Mutex<Written>,
     /// Content files of deleted files. They go once the journal has it that the file is gone.
     doomed: Mutex<Vec<u32>>,
@@ -169,6 +213,8 @@ pub struct Cache {
 }
 
 const PACKED_FILE: u32 = NONE;
+/// The mode of a content file that the kernel was given.
+const SHOWN: u32 = 0o444;
 
 /// The stretches of a file that take space on the disk.
 fn filled(f: &File) -> io::Result<Vec<(u64, u64)>> {
@@ -235,9 +281,9 @@ impl Cache {
         crate::os::keep_sparse(&small);
         Ok(Cache {
             store, journal, list, dir: dir.into(), small, large: Default::default(), t: Table::new(MAX_BLOCKS)?, met: Table::new(MAX_BLOCKS / GROUP as usize / 64)?, land: std::array::from_fn(|_| Mutex::new(())), order: vec![],
-            clock: 1.into(), began: Instant::now(), waiters: Default::default(), predict: Default::default(), guard: RwLock::new(()), pinned: Default::default(),
-            prefetch_slots: Arc::new(Semaphore::new(8)), small_slots: Arc::new(Semaphore::new(48)), rt, count: 0.into(), loose: 0.into(), blind: 0.into(), readers: 0.into(), lone: 0.into(), missed: 0.into(), budget: (budget / BLOCK).max(16) as u32, limit: ((budget / BLOCK).max(16) as u32).into(), low: false.into(), stuck: false.into(),
-            evicting: false.into(), learn, unsent: 0.into(), waiting: Default::default(), arrived: Default::default(), written: Default::default(), doomed: Default::default(),
+            clock: 1.into(), share: ((budget / BLOCK / 2) as u32).into(), third: std::env::var("ATTIC_APART").ok().and_then(|s| s.parse().ok()).unwrap_or(APART).max(3) / 3, began: Instant::now(), waiters: Default::default(), predict: Default::default(), guard: RwLock::new(()), pinned: Default::default(), shown: Default::default(), mount: OnceLock::new(),
+            prefetch_slots: Arc::new(Semaphore::new(8)), small_slots: Arc::new(Semaphore::new(48)), rt, count: 0.into(), loose: 0.into(), blind: 0.into(), readers: 0.into(), lone: 0.into(), missed: 0.into(), budget: (budget / BLOCK).max(16) as u32, limit: ((budget / BLOCK).max(16) as u32).into(), allowed: ((budget / BLOCK).max(16) as u32).into(), weight: Default::default(), squeezed: false.into(), weigh: Mutex::new((Instant::now(), Instant::now())), low: false.into(), stuck: false.into(),
+            evicting: false.into(), learn, unsent: 0.into(), waiting: Default::default(), resting: 0.into(), arrived: Default::default(), arrivals: 0.into(), written: Default::default(), doomed: Default::default(),
             stalls: 0.into(), fetched: 0.into(), pieces: 0.into(),
         })
     }
@@ -267,6 +313,85 @@ impl Cache {
     /// What is here, in blocks.
     pub fn held(&self) -> u32 {
         self.count.load(Relaxed) + self.loose.load(Relaxed) / PIECES
+    }
+    /// About how many MB the content takes on the disk. What came since the last look counts in full.
+    pub fn on_disk(&self) -> u32 {
+        let held = self.held();
+        let mut w = self.weight.lock().unwrap();
+        let (mb, then) = w.get_or_insert((held, held));
+        if held < *then {
+            (*mb, *then) = ((*mb as u64 * held as u64).div_ceil(*then as u64) as u32, held);
+        }
+        *mb + (held - *then)
+    }
+    /// Measures it now and then. changed: something was written since the last call.
+    pub fn measure(&self, changed: bool) {
+        let now = Instant::now();
+        {
+            let mut w = self.weigh.lock().unwrap();
+            if changed || self.weight.lock().unwrap().is_none_or(|x| x.1 != self.held()) {
+                w.1 = now + Duration::from_secs(45); // by then the kernel has written everything out
+            }
+            if now < w.0 || now > w.1 {
+                return;
+            }
+        }
+        let held = self.held();
+        match crate::weight::of(&self.dir.join("f"), &self.small) {
+            Ok(n) => {
+                let mb = (n.div_ceil(BLOCK) as u32).min(held);
+                *self.weight.lock().unwrap() = Some((mb, held));
+                // The disk compresses. All small files share one file there, which must not lose that by a few of them.
+                if mb < held / 10 * 9 && !self.squeezed.swap(true, Relaxed) {
+                    crate::os::keep_compressing(&self.small);
+                }
+            }
+            Err(x) => eprintln!("cannot measure the cache: {x}"),
+        }
+        self.weigh.lock().unwrap().0 = Instant::now() + now.elapsed() * 100; // a large cache takes a while
+        self.leave_room();
+    }
+    /// Makes a block count as just used.
+    pub fn used(&self, b: u32) -> bool {
+        let x = &self.t[b];
+        x.stamp.store(self.clock.load(Relaxed), Relaxed);
+        x.read.store(u16::MAX, Relaxed);
+        if x.used.swap(2, Relaxed) != 2 {
+            self.predict.lock().unwrap().now.push(b);
+        }
+        self.visit(b);
+        true
+    }
+    /// The blocks that programs came back to, newest first, as many as half of the cache can hold: which of them are
+    /// not here. For a quiet moment, so the share for this kind is half of the cache again.
+    pub fn missing(&self) -> Vec<u32> {
+        if !self.learn {
+            return vec![];
+        }
+        let half = self.limit.load(Relaxed) / 2;
+        self.share.store(half, Relaxed);
+        let now = self.now();
+        let mut all: Vec<(u32, u32)> = self.met().map(|b| (b, &self.t[b])).filter(|(b, x)| x.visits.load(Relaxed) > 1 && now.wrapping_sub(x.seen.load(Relaxed)) / 3 < RECENT && self.list.place(*b).key != DEAD_KEY).map(|(b, x)| (x.stamp.load(Relaxed), b)).collect();
+        all.sort_unstable_by(|a, b| b.cmp(a));
+        all.truncate(half as usize);
+        all.into_iter().map(|x| x.1).filter(|&b| self.t[b].state.load(Acquire) == ABSENT && !self.in_part(b) && self.list.place(b).loc.clen > 0).collect()
+    }
+    /// Something is wanted again that was dropped. Its kind gets more of the cache, at the cost of the other. A job
+    /// that needs the room gets it fast; what it pushed out comes back in a quiet moment.
+    fn regret(&self, came_back: bool) {
+        let limit = self.limit.load(Relaxed);
+        let _ = self.share.try_update(Relaxed, Relaxed, |s| Some(if came_back { s + 1 } else { s.saturating_sub(8) }.clamp(limit / 10, limit / 2)));
+    }
+    fn now(&self) -> u16 {
+        ((SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_secs()) / self.third) as u16).max(1)
+    }
+    fn visit(&self, b: u32) {
+        let (x, now) = (&self.t[b], self.now());
+        let was = x.seen.load(Relaxed);
+        if was == 0 || now.wrapping_sub(was) >= 3 {
+            x.seen.store(now, Relaxed);
+            x.visits.store(x.visits.load(Relaxed).saturating_add(1), Relaxed);
+        }
     }
     fn landing(&self, b: u32) -> MutexGuard<'_, ()> {
         self.land[b as usize % self.land.len()].lock().unwrap()
@@ -316,15 +441,23 @@ impl Cache {
             let runs = self.list.runs(first);
             if runs.is_empty() {
                 fs::remove_file(f.path())?;
-            } else if !clean {
+                continue;
+            }
+            let mut shown = f.metadata()?.permissions().mode() & 0o777 == SHOWN;
+            if !clean {
                 let file = self.file(first)?;
-                for (from, to) in filled(&file)? {
-                    for k in (from / BLOCK) as u32..to.div_ceil(BLOCK) as u32 {
-                        if !runs.iter().any(|r| k >= r.k0 && k - r.k0 < r.count && self.present(r.b0 + k - r.k0)) {
-                            punch(&file, k as u64 * BLOCK, BLOCK);
-                        }
-                    }
+                let here = |k: u32| runs.iter().any(|r| k >= r.k0 && k - r.k0 < r.count && self.present(r.b0 + k - r.k0));
+                let blocks: Vec<u32> = filled(&file)?.into_iter().flat_map(|(from, to)| (from / BLOCK) as u32..to.div_ceil(BLOCK) as u32).collect();
+                if !shown {
+                    blocks.into_iter().filter(|&k| !here(k)).for_each(|k| punch(&file, k as u64 * BLOCK, BLOCK));
+                } else if !blocks.iter().all(|&k| here(k)) {
+                    // Programs from before the crash can still have it mapped, so a new file takes over what is needed.
+                    self.renew(first, &file, blocks.into_iter().filter(|&k| here(k)))?;
+                    shown = false;
                 }
+            }
+            if shown {
+                self.shown.get_mut().unwrap().insert(first);
             }
         }
         let next = self.list.next.load(Relaxed);
@@ -346,6 +479,22 @@ impl Cache {
                 }
             }
         }
+        // It fitted when the drive was last used. Soon measure() knows better.
+        let held = self.held();
+        *self.weight.lock().unwrap() = Some((held.min(self.budget), held));
+        self.leave_room();
+        // What was used last, and how often, oldest first.
+        let uses = fs::read(self.dir.join("uses")).unwrap_or_default();
+        for (i, c) in uses.chunks_exact(8).enumerate() {
+            let (b, w) = (word(c, 0), word(c, 1));
+            if b < next && self.list.place(b).key != DEAD_KEY {
+                self.meet(b);
+                self.t[b].stamp.store(i as u32 + 1, Relaxed);
+                self.t[b].seen.store(w as u16, Relaxed);
+                self.t[b].visits.store((w >> 16) as u8, Relaxed);
+            }
+        }
+        self.clock.store(uses.len() as u32 / 8 + 1, Relaxed);
         // It says nothing any more once something has changed.
         match fs::remove_file(kept) {
             Err(x) if x.kind() != io::ErrorKind::NotFound => Err(x),
@@ -369,8 +518,13 @@ impl Cache {
         fs::write(self.dir.join("pieces"), v)
     }
 
-    /// Keeps the order of first uses for the next session.
+    /// Keeps the order of first uses for the next session, and what is known about the blocks that are here or may come back.
     pub fn save_order(&self) -> io::Result<()> {
+        let mut uses: Vec<(u32, u32, u32)> = self.met().map(|b| (b, &self.t[b])).filter(|(b, x)| (x.visits.load(Relaxed) > 1 || self.present(*b) || self.in_part(*b)) && self.list.place(*b).key != DEAD_KEY).map(|(b, x)| (x.stamp.load(Relaxed), b, x.seen.load(Relaxed) as u32 | (x.visits.load(Relaxed) as u32) << 16)).collect();
+        uses.sort_unstable();
+        uses.drain(..uses.len().saturating_sub(4 * self.budget as usize));
+        fs::write(self.dir.join("uses.new"), uses.iter().flat_map(|x| (x.1 as u64 | (x.2 as u64) << 32).to_le_bytes()).collect::<Vec<u8>>())?;
+        fs::rename(self.dir.join("uses.new"), self.dir.join("uses"))?;
         let now = self.predict.lock().unwrap().now.clone();
         let mut seen = HashSet::new();
         let now = now.iter().map(|&b| (b, self.t[b].read.load(Relaxed)));
@@ -422,6 +576,52 @@ impl Cache {
         b
     }
 
+    /// Notes that the kernel gets this file. The mode of the file says it too, for the time after a crash.
+    pub fn show(&self, first: u32, f: &File) -> io::Result<()> {
+        if self.shown.lock().unwrap().insert(first) && let Err(x) = f.set_permissions(fs::Permissions::from_mode(SHOWN)) {
+            self.shown.lock().unwrap().remove(&first);
+            return Err(x);
+        }
+        Ok(())
+    }
+    /// Puts a new file with only these blocks in the place of a content file.
+    fn renew(&self, first: u32, old: &File, keep: impl Iterator<Item = u32>) -> io::Result<()> {
+        let (path, new) = (self.dir.join("f").join(first.to_string()), self.dir.join("f").join(format!("{first}.new")));
+        let (f, end) = (File::create(&new)?, old.metadata()?.len());
+        crate::os::keep_sparse(&f);
+        for k in keep {
+            crate::os::copy(old, &f, k as i64 * BLOCK as i64, ((k as u64 + 1) * BLOCK).min(end) as i64)?;
+        }
+        f.set_len(end)?;
+        f.sync_all()?;
+        fs::rename(&new, &path)?;
+        self.large.lock().unwrap().remove(&first);
+        Ok(())
+    }
+    /// Which of the files that the kernel was given are mapped by a program right now. Dropping those would free nothing.
+    fn mapped(&self) -> HashSet<u32> {
+        let mut v = HashSet::new();
+        let shown: Vec<u32> = { let pinned = self.pinned.lock().unwrap(); self.shown.lock().unwrap().iter().filter(|x| !pinned.contains(x)).copied().collect() };
+        let Some(at) = self.mount.get().filter(|_| !shown.is_empty()).and_then(|m| m.to_str()) else { return v };
+        let at = at.replace('\\', "\\134").replace(' ', "\\040").replace('\t', "\\011").replace('\n', "\\012");
+        let table = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        let Some(dev) = table.lines().rev().map(|l| l.split(' ').collect::<Vec<_>>()).find(|w| w.get(4) == Some(&at.as_str())).and_then(|w| {
+            let (a, b) = w[2].split_once(':')?;
+            Some(format!("{:02x}:{:02x}", a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))
+        }) else { return v };
+        let inodes: HashMap<u64, u32> = shown.into_iter().filter_map(|f| Some((self.list.owner(f)? as u64 + 1, f))).collect();
+        for p in fs::read_dir("/proc").into_iter().flatten().flatten().filter(|p| p.file_name().as_encoded_bytes()[0].is_ascii_digit()) {
+            // A path in there can be anything, so this is not always text.
+            for l in fs::read(p.path().join("maps")).unwrap_or_default().split(|&c| c == b'\n') {
+                let mut w = l.split(|&c| c == b' ').skip(3);
+                if w.next() == Some(dev.as_bytes()) && let Some(f) = w.next().and_then(|i| std::str::from_utf8(i).ok()?.parse().ok()).and_then(|i: u64| inodes.get(&i)) {
+                    v.insert(*f);
+                }
+            }
+        }
+        v
+    }
+
     pub fn file(&self, first: u32) -> io::Result<Arc<File>> {
         let mut m = self.large.lock().unwrap();
         if let Some(f) = m.get(&first) {
@@ -446,6 +646,10 @@ impl Cache {
     /// Whether a stretch of a block can be read now.
     pub fn has(&self, b: u32, at: u32, end: u32) -> bool {
         self.present(b) || self.need(b, at, end) & !(self.t[b].parts.load(Acquire) as u32) == 0
+    }
+    /// Some of its pieces are here, but not the whole block.
+    fn in_part(&self, b: u32) -> bool {
+        self.t[b].state.load(Acquire) == ABSENT && self.t[b].parts.load(Acquire) != 0
     }
     /// The pieces that a stretch of a block sits in.
     fn need(&self, b: u32, at: u32, end: u32) -> u32 {
@@ -478,6 +682,7 @@ impl Cache {
                 self.leave_room();
             }
         }
+        self.firm(b)?;
         // Marked before, so that a crash cannot leave a changed block that counts as clean, and
         // again after, in case the uploader read the block in between.
         self.dirtied(b);
@@ -504,6 +709,7 @@ impl Cache {
     /// Zeros the rest of a block that is here.
     pub fn cut(&self, b: u32, at: u32) -> io::Result<()> {
         let _one = self.landing(b);
+        self.firm(b)?;
         self.dirtied(b);
         let (f, pos) = self.place(b)?;
         punch(f.as_deref().unwrap_or(&self.small), pos + at as u64, BLOCK - at as u64);
@@ -517,6 +723,7 @@ impl Cache {
         let x = &self.t[b];
         x.wrote.store(self.seconds(), Relaxed);
         x.stamp.store(self.clock.load(Relaxed), Relaxed);
+        self.visit(b);
         let was = x.dirty.swap(DIRTY, AcqRel);
         if was != DIRTY {
             self.journal.add(|v| Rec::Dirty(b).put(v));
@@ -532,7 +739,7 @@ impl Cache {
     pub fn again(&self, b: u32) -> bool {
         let _g = self.guard.read().unwrap();
         let _one = self.landing(b);
-        let ok = self.present(b) && self.list.place(b).key != DEAD_KEY;
+        let ok = self.present(b) && self.list.place(b).key != DEAD_KEY && self.firm(b).is_ok();
         if ok {
             self.dirtied(b);
         }
@@ -583,6 +790,7 @@ impl Cache {
             None => self.list.clear(blocks),
             Some(first) => {
                 self.large.lock().unwrap().remove(&first);
+                self.shown.lock().unwrap().remove(&first);
                 self.written.lock().unwrap().files.remove(&first);
                 self.doomed.lock().unwrap().push(first);
             }
@@ -654,13 +862,35 @@ impl Cache {
         crate::os::sync_folder(&self.dir, &self.small)
     }
     pub fn note_arrivals(&self) -> io::Result<()> {
-        let new = std::mem::take(&mut *self.arrived.lock().unwrap());
+        let new = self.arrived.lock().unwrap().clone();
         if new.is_empty() {
             return Ok(());
         }
         self.sync_all()?;
         let _g = self.guard.read().unwrap();
-        self.journal.add(|v| new.iter().filter(|&&b| self.present(b)).for_each(|&b| Rec::Here(b).put(v)));
+        // One that left and arrived again meanwhile waits for the next time.
+        let mut a = self.arrived.lock().unwrap();
+        let safe: Vec<u32> = new.into_iter().filter(|(b, n)| a.get(b).is_some_and(|x| x.0 == n.0)).map(|x| x.0).collect();
+        safe.iter().for_each(|b| { a.remove(b); });
+        self.journal.add(|v| safe.iter().filter(|&&b| self.present(b)).for_each(|&b| Rec::Here(b).put(v)));
+        Ok(())
+    }
+    /// Fetched blocks that may not be on the disk yet.
+    pub fn unsafe_yet(&self) -> HashSet<u32> {
+        self.arrived.lock().unwrap().iter().filter(|x| !x.1.1).map(|x| *x.0).collect()
+    }
+    /// Comes before a change to a block. After a power cut, a changed block counts as newer than the one in the
+    /// bucket and is sent again as a whole, so the rest of it must be on the disk first.
+    fn firm(&self, b: u32) -> io::Result<()> {
+        if self.t[b].dirty.load(Acquire) != CLEAN || self.arrived.lock().unwrap().get(&b).is_none_or(|x| x.1) {
+            return Ok(());
+        }
+        let file = self.key_of(b).map(|x| x.0);
+        let mut new = self.arrived.lock().unwrap().clone();
+        new.retain(|&b, x| !x.1 && self.key_of(b).map(|x| x.0) == file);
+        self.place(b)?.0.as_deref().unwrap_or(&self.small).sync_data()?;
+        let mut a = self.arrived.lock().unwrap();
+        new.iter().for_each(|(b, n)| if let Some(x) = a.get_mut(b) && x.0 == n.0 { x.1 = true });
         Ok(())
     }
 
@@ -668,7 +898,11 @@ impl Cache {
     pub fn touch(self: &Arc<Self>, b: u32, at: u32, end: u32) {
         self.meet(b);
         let x = &self.t[b];
-        x.stamp.store(self.clock.fetch_add(1, Relaxed), Relaxed);
+        let before = x.stamp.swap(self.clock.fetch_add(1, Relaxed), Relaxed);
+        self.visit(b);
+        if before != 0 && x.state.load(Acquire) == ABSENT && x.parts.load(Relaxed) | x.coming.load(Relaxed) == 0 {
+            self.regret(x.visits.load(Relaxed) > 1);
+        }
         let first_use = x.used.swap(2, Relaxed) != 2;
         let want = self.need(b, at, end);
         x.read.fetch_or(if want == ALL { u16::MAX } else { want as u16 }, Relaxed);
@@ -705,10 +939,25 @@ impl Cache {
         }).last().unwrap_or(b);
         {
             let mut p = self.predict.lock().unwrap();
+            if key != PACKED {
+                let was = p.seen.iter().position(|s| s.first == key - 1).map(|i| p.seen.remove(i));
+                let mut s = was.unwrap_or(Seen { first: key - 1, head: 0, blocks: 0, last: NONE });
+                if here.k == 0 {
+                    s.head |= if want == ALL { u16::MAX } else { want as u16 };
+                }
+                s.blocks += (s.last != b) as u32;
+                s.last = b;
+                if p.seen.len() >= 16 {
+                    p.seen.remove(0);
+                }
+                p.seen.push(s);
+            }
+            // The kernel reads a little more than a program asks for. That is not yet going through the file.
+            let glance = p.glance.is_some_and(|x| x.elapsed() < Duration::from_secs(2)) && key != PACKED && here.k == 0 && end <= 512 << 10;
             let prev = std::mem::replace(&mut p.prev, (b, at, end));
             if prev.0 == b && !first_use {
                 // A second read in the same block of a big file, right behind the first: a real read-through, not a jump.
-                let follows = key != PACKED && at >= prev.1 && at <= prev.2.saturating_add(256 << 10);
+                let follows = key != PACKED && !glance && at >= prev.1 && at <= prev.2.saturating_add(256 << 10);
                 if follows && let Some(s) = p.streams.iter_mut().find(|s| s.last == b && s.upto == b) {
                     s.upto = goes_on(b + s.window, s.cross);
                     near = (b..=s.upto).collect();
@@ -764,7 +1013,10 @@ impl Cache {
                     p.streams.push(s);
                 }
                 None => {
-                    let to = if known || (key != PACKED && here.k != 0) { b } else { goes_on(b + 2, false) };
+                    if glance {
+                        near.clear();
+                    }
+                    let to = if glance || known || (key != PACKED && here.k != 0) { b } else { goes_on(b + 2, false) };
                     near.extend(b + 1..=to);
                     if p.streams.len() >= 16 {
                         p.streams.remove(0);
@@ -777,6 +1029,25 @@ impl Cache {
         let (single, full): (Vec<_>, Vec<_>) = far.into_iter().partition(|x| few(x.1) && self.need(x.0, 0, 1) != ALL);
         single.into_iter().for_each(|(n, parts)| self.ask(n, parts));
         self.request(&full.into_iter().map(|x| x.0).collect::<Vec<_>>(), far_how);
+    }
+
+    /// How many pieces programs lately read of a large file, and which ones of its first block.
+    pub fn seen(&self, first: u32) -> Option<(u32, u16)> {
+        let p = self.predict.lock().unwrap();
+        p.seen.iter().find(|s| s.first == first).map(|s| (s.blocks.saturating_sub((s.head != 0) as u32) * PIECES + s.head.count_ones(), s.head))
+    }
+    pub fn glance(&self, on: bool) {
+        self.predict.lock().unwrap().glance = on.then(Instant::now);
+    }
+    /// Fetches what someone who goes through a folder will read next: these blocks, or only some pieces of the first.
+    pub fn ahead(self: &Arc<Self>, blocks: &[u32], head: Option<u16>) {
+        match head {
+            Some(parts) => for &b in blocks.iter().take(1).filter(|&&b| self.list.place(b).loc.clen > 0) {
+                // A short block is stored as one piece, which only comes as a whole.
+                if self.need(b, 0, 1) == ALL { self.request(&[b], How::Sure) } else { self.ask(b, parts) }
+            },
+            None => self.request(blocks, How::Sure),
+        }
     }
 
     /// Starts fetching what a program waits for.
@@ -989,7 +1260,7 @@ impl Cache {
         }
         let cuts = place.cuts;
         let (from, to) = (span(l, &cuts, i).0, span(l, &cuts, end - 1).1);
-        if to > l.clen as usize {
+        if to > l.clen as usize || from >= to {
             return Ok(false);
         }
         let get = async {
@@ -1067,12 +1338,12 @@ impl Cache {
         self.fetched.fetch_add(1, Relaxed);
         let x = &self.t[b];
         x.stamp.store(self.clock.load(Relaxed), Relaxed);
+        self.arrived.lock().unwrap().insert(b, (self.arrivals.fetch_add(1, Relaxed), false)); // before it counts as here
         {
             let _one = self.landing(b);
             x.state.store(PRESENT, Release);
             self.no_parts(b);
         }
-        self.arrived.lock().unwrap().push(b);
         self.wake(b, true);
         Ok(())
     }
@@ -1149,11 +1420,15 @@ impl Cache {
             }
             return;
         }
-        let new = (self.held() as u64 + free).saturating_sub(spare).clamp(16, self.budget as u64) as u32;
-        self.limit.store(new, Relaxed);
+        let (held, used) = (self.held() as u64, self.on_disk() as u64);
+        let may = (used + free).saturating_sub(spare).clamp(16, self.budget as u64);
+        self.allowed.store(may as u32, Relaxed);
+        self.limit.store(if used <= may { held + may - used } else { held * may / used }.min(4 * may) as u32, Relaxed);
         self.low.store(free < spare / 2, Relaxed);
     }
-    /// Drops the blocks that were not used for the longest time, when there are too many.
+    /// Drops blocks when there are too many: first what was used in one go only, then what someone came back to,
+    /// each from the longest unused on. The second kind has a share of the cache for itself, so that one big job
+    /// cannot push out everything. The share is half at first, and moves when the wrong things were dropped.
     pub fn trim(self: &Arc<Self>) {
         if self.held() > self.limit.load(Relaxed) && !self.evicting.swap(true, AcqRel) {
             let me = self.clone();
@@ -1166,28 +1441,57 @@ impl Cache {
             });
         }
     }
+    fn blocks_of(&self, first: u32) -> Vec<u32> {
+        self.list.runs(first).iter().flat_map(|r| r.b0..r.b0 + r.count).collect()
+    }
     fn evict(&self) -> io::Result<()> {
         // Counted in pieces, since many blocks are here only in part.
-        let goal = self.held().saturating_sub(self.limit.load(Relaxed) / 10 * 9) * PIECES;
-        let in_part = |b: u32| self.t[b].state.load(Acquire) == ABSENT && self.t[b].parts.load(Acquire) != 0;
-        let mut old: Vec<(u32, u32)> = self.met().filter(|&b| (self.present(b) || in_part(b)) && self.t[b].dirty.load(Acquire) == CLEAN).map(|b| (self.t[b].stamp.load(Relaxed), b)).collect();
+        let over = |of: u32| self.held().saturating_sub(self.limit.load(Relaxed) * of / 100) * PIECES;
+        // No more than needed goes of what someone came back to: soon more of the rest is sent, and can go instead.
+        let (goal, least) = (over(90), over(98));
+        let in_part = |b: u32| self.in_part(b);
+        let mut old: Vec<(bool, u32, u32)> = self.met().filter(|&b| (self.present(b) || in_part(b)) && self.t[b].dirty.load(Acquire) == CLEAN).map(|b| (self.t[b].visits.load(Relaxed) > 1, self.t[b].stamp.load(Relaxed), b)).collect();
+        old.sort_unstable();
+        // While much waits to be sent, a job needs what is left for the files that it works on.
+        let free = self.limit.load(Relaxed).saturating_sub(self.unsent.load(Relaxed));
+        let mut room = self.share.load(Relaxed).min(free / 2) * PIECES;
+        for x in old.iter_mut().rev().take_while(|x| x.0) {
+            let size = if in_part(x.2) { self.t[x.2].parts.load(Relaxed).count_ones() } else { PIECES };
+            x.0 = room >= size;
+            room = room.saturating_sub(size);
+        }
         old.sort_unstable();
         let (mut gone, mut loose, mut sum) = (vec![], vec![], 0);
+        let (mapped, mut looked, mut whole) = (self.mapped(), HashSet::new(), vec![]);
         {
             let _g = self.guard.write().unwrap();
             let pinned = self.pinned.lock().unwrap();
-            for (_, b) in old {
-                if sum >= goal {
+            for (kept, _, b) in old {
+                if sum >= if kept { least } else { goal } {
                     break;
                 }
                 let x = &self.t[b];
+                let place = self.list.place(b);
+                let first = place.key.wrapping_sub(1);
+                if place.key != PACKED && self.shown.lock().unwrap().contains(&first) {
+                    if !looked.insert(first) || pinned.contains(&first) || mapped.contains(&first) {
+                        continue;
+                    }
+                    let all = self.blocks_of(first);
+                    if all.iter().any(|&b| ![ABSENT, PRESENT].contains(&self.t[b].state.load(Acquire)) || self.t[b].dirty.load(Acquire) != CLEAN) {
+                        continue;
+                    }
+                    let ours: Vec<(u32, Loc)> = all.into_iter().filter(|&b| self.t[b].state.compare_exchange(PRESENT, INFLIGHT, AcqRel, Acquire).is_ok()).map(|b| (b, self.list.place(b).loc)).collect();
+                    sum += ours.len() as u32 * PIECES;
+                    whole.push((first, ours));
+                    continue;
+                }
                 if in_part(b) {
                     sum += x.parts.load(Relaxed).count_ones();
                     loose.push(b);
                     continue;
                 }
-                let place = self.list.place(b);
-                if place.key != PACKED && pinned.contains(&(place.key - 1)) || x.dirty.load(Acquire) != CLEAN {
+                if place.key != PACKED && pinned.contains(&first) || x.dirty.load(Acquire) != CLEAN {
                     continue;
                 }
                 if x.state.compare_exchange(PRESENT, INFLIGHT, AcqRel, Acquire).is_ok() {
@@ -1205,8 +1509,34 @@ impl Cache {
             }
         }
         // On the disk, the journal must know before the content goes.
-        self.journal.add(|v| gone.iter().for_each(|x| Rec::Gone(x.0).put(v)));
+        self.journal.add(|v| gone.iter().chain(whole.iter().flat_map(|w| &w.1)).for_each(|x| Rec::Gone(x.0).put(v)));
         let r = self.sync(true);
+        for (first, ours) in &whole {
+            {
+                let _g = self.guard.write().unwrap();
+                let all = self.blocks_of(*first);
+                // It may have been changed, cut or deleted in the meantime. What is new in it then keeps all of it here.
+                let same: Vec<bool> = ours.iter().map(|&(b, l)| self.unchanged(b, l)).collect();
+                let mine: HashSet<u32> = ours.iter().zip(&same).filter(|x| *x.1).map(|x| x.0.0).collect();
+                let drop = r.is_ok() && all.iter().all(|b| (mine.contains(b) || self.t[*b].state.load(Acquire) == ABSENT) && self.t[*b].dirty.load(Acquire) == CLEAN)
+                    && fs::remove_file(self.dir.join("f").join(first.to_string())).is_ok();
+                if drop {
+                    self.large.lock().unwrap().remove(first);
+                    self.shown.lock().unwrap().remove(first);
+                    all.iter().for_each(|&b| self.no_parts(b));
+                }
+                for (&(b, _), &same) in ours.iter().zip(&same) {
+                    if drop || !same {
+                        self.count.fetch_sub(1, Relaxed);
+                    }
+                    if same {
+                        self.no_parts(b);
+                        self.t[b].state.store(if drop { ABSENT } else { PRESENT }, Release);
+                    }
+                }
+            }
+            ours.iter().for_each(|x| self.wake(x.0, true));
+        }
         for &(b, l) in &gone {
             {
                 let _g = self.guard.write().unwrap();

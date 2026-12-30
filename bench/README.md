@@ -1,0 +1,26 @@
+# Checks and benchmarks
+
+The latest numbers are in [RESULTS.md](RESULTS.md).
+
+They work in a disk image on the hard disk (`bench/place.sh`), to spare the SSD. Only for speed that counts, set `ATTIC_BENCH` to a folder on the SSD.
+
+Run them with a `lockcheck` build too (`ATTIC_BIN=<path>`), after every change to code that takes locks.
+
+- `bench/check.sh`: thousands of random file operations compared with a plain folder, through restarts, kills and an empty cache. `SMALL=1` makes every limit tiny, so that cleaning up and reloading happen all the time. `R2=<bucket url>` uses a real bucket.
+- `bench/clean.sh`: deleted content leaves the bucket, with kills at random moments.
+- `bench/close.sh [ms]`: files closed shortly before a crash, on a disk where every write takes that long. `bench/slowcut.sh [ms]`: power cuts in the middle of a sync on such a disk.
+- `bench/readers.sh`: files that grow while others read them.
+- `bench/heads.sh`: someone who reads only the start of each file in a folder, among them files stored in one piece.
+- `bench/links.sh <folder on a drive>`: hard links as real programs use them.
+- `bench/mapped.sh`: programs that write through mapped memory, with a stop right after.
+- `bench/keep.sh [MB]`: what is left of the files used every day after a big job wrote its own files and deleted them.
+- `bench/upload.sh [MB]`: how fast changes leave when every upload takes a second and one in ten gets stuck. `VIA=<address>` sends `bench/check.sh` through such a line as well.
+- `bench/daily.sh`: git, SQLite, cargo, a dropped line, a power cut.
+- `bench/gaps.sh`: indexers, the journal's size, a full cache, a full disk.
+- `bench/weight.sh`: whether a cache on a disk that compresses holds more and still stays within its size.
+- `bench/rebuild.sh`: a day of small edits and builds of a Rust project, with how much is uploaded for it.
+- `bench/many.sh`: memory and speed with a million files.
+- `bench/work.sh`: real commands (git, grep, python, a site build) on a big drive, each with an empty cache.
+- `bench/uses.sh attic|disk`: what people do with a drive: photos, films, a web project, a zip, a database.
+- `bench/race.sh`: the same jobs for Attic, JuiceFS, ZeroFS, geesefs and rclone.
+- `bench/theirs.sh`: the tests that those projects publish about themselves.

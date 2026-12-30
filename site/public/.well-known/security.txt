@@ -1,0 +1,4 @@
+Contact: mailto:hi@arunprakashg.com
+Expires: 2027-10-05T00:00:00.000Z
+Preferred-Languages: en
+Canonical: https://attic.arunprakashg.com/.well-known/security.txt
