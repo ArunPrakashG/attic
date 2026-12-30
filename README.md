@@ -99,7 +99,7 @@ Next come one drive on two computers, encryption before upload, and the Mac vers
 
 Your app talks to the drive through FUSE. The list of files is a small database on your PC and takes at most about 60 MB of memory, however many files there are. Small files are packed together into 1 MiB blocks, large ones are cut into them, and each block is compressed in pieces of 128 KiB that can be fetched alone. Every change goes into a journal on your PC first, and from there to the bucket.
 
-The cache takes at most the size you give it, and less when the disk is nearly full: a twentieth of the disk (256 MB to 10 GB) stays free. Search indexers see only what is on your PC already. Space of deleted files is freed in the bucket in the background. While the drive is off its folder is locked, so nothing lands on the PC unnoticed.
+The cache takes at most the size you give it, counted as the disk stores it: where the disk compresses, as btrfs does on many Linux systems, about twice as much fits. It takes less when the disk is nearly full: a twentieth of the disk (256 MB to 10 GB) stays free. Results of a build, in folders that carry a `CACHEDIR.TAG` as those of cargo do, wait up to ten minutes before they are uploaded, because the next build often replaces them. Search indexers see only what is on your PC already. Space of deleted files is freed in the bucket in the background. While the drive is off its folder is locked, so nothing lands on the PC unnoticed.
 
 <details>
 <summary><b>The code, file by file</b></summary>

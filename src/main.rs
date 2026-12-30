@@ -6,6 +6,7 @@ mod lock;
 mod pack;
 mod store;
 mod tree;
+mod weight;
 
 use lock::Mutex;
 use drive::Drive;
@@ -517,7 +518,7 @@ fn main() -> io::Result<()> {
                     let now = c.touches();
                     if now != seen {
                         warm.warm(8).await;
-                    } else if filled != now && c.unsent.load(Relaxed) == 0 {
+                    } else if filled != now && c.unsent.load(Relaxed) <= c.resting.load(Relaxed) {
                         // A quiet moment: what a big job pushed out comes back, until a program wants something.
                         let mut all = true;
                         for x in c.missing().chunks(4) {

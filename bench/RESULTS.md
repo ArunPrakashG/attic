@@ -1,3 +1,33 @@
+# Building all day, 30 December 2026
+
+`bench/rebuild.sh`: a large game in Rust is cloned onto the drive, built, built again without a change, and built after each of six small edits. The cache and the test server were on the same hard disk, behind an imitated line of 158 Mbps down and 278 Mbps up. Other programs were running, so the times are rough. The amounts sent are exact.
+
+| | Before | Build results wait | Hard disk |
+|---|---|---|---|
+| First build | 268 s, 776 MB sent | 208 s, 673 MB sent | 118 s |
+| Nothing to do | 2.6 s | 3.0 s | 0.4 s |
+| Each small edit | 28 to 39 s, 179 to 191 MB sent | 17 to 25 s, 0 to 1 MB sent | 12 to 73 s |
+| Sent in all, with the clone | 2,191 MB | 1,175 MB | |
+
+Blocks of large files in a folder with a `CACHEDIR.TAG` now wait until nothing has written to them for ten minutes, unless the cache is full or more than a third of it is not sent yet. They are safe from a crash of the PC all that time, because they are on its disk; they are just not in the bucket yet, and `attic status` says how much waits. `attic sync` sends them at once.
+
+Weak spot: a first build is still slower than on the disk itself, and with nothing to do a build takes seconds instead of a moment.
+
+## A cache on a disk that compresses
+
+`bench/weight.sh`: 400 MB of text and then 300 MB that does not shrink, with a cache of 200 MB on btrfs with `compress=zstd:1`.
+
+| | Before | Now |
+|---|---|---|
+| Of the 400 MB of text, kept here | 191 MB, 20 MB used on the disk | all, 37 MB used on the disk |
+| After the 300 MB that does not shrink | not measured | 187 MB used on the disk |
+
+The cache used to count content before compression. In the cache of the drive used every day, 2.4 GB of it took 1.0 GB on the disk.
+
+## How much of the line an upload uses
+
+600 MB that does not shrink, to R2, two rounds, in turns with a plain upload over 4 or 12 connections: Attic 184 and 190 Mbps, the plain upload 201 to 204 Mbps. Attic keeps at most 64 MB on its way at once. With 128 MB it was 183 and 188 Mbps, with 256 MB 190 and 174, so no faster, and it took about 65 and 210 MB more memory.
+
 # What people do with a drive, 29 December 2026
 
 `bench/uses.sh`: 600 photos (2.5 GB, 4 MB each), a 1.2 GB film, a web project with 12,000 files, a zip with 11,755 files, a 400 MB database. Attic at 8ac46af with a 5 GB cache on the SSD, real R2. The hard disk and the SSD are the ones in this PC. Attic and the hard disk took turns, twice; the SSD had one turn. Sources came from memory. Another program was building during part of the first Attic turn; the hard disk was otherwise idle. Seconds, every value measured.

@@ -17,6 +17,8 @@ Run them with a `lockcheck` build too (`ATTIC_BIN=<path>`), after every change t
 - `bench/upload.sh [MB]`: how fast changes leave when every upload takes a second and one in ten gets stuck. `VIA=<address>` sends `bench/check.sh` through such a line as well.
 - `bench/daily.sh`: git, SQLite, cargo, a dropped line, a power cut.
 - `bench/gaps.sh`: indexers, the journal's size, a full cache, a full disk.
+- `bench/weight.sh`: whether a cache on a disk that compresses holds more and still stays within its size.
+- `bench/rebuild.sh`: a day of small edits and builds of a Rust project, with how much is uploaded for it.
 - `bench/many.sh`: memory and speed with a million files.
 - `bench/work.sh`: real commands (git, grep, python, a site build) on a big drive, each with an empty cache.
 - `bench/uses.sh attic|disk`: what people do with a drive: photos, films, a web project, a zip, a database.
