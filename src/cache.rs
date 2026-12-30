@@ -189,6 +189,8 @@ pub struct Cache {
     /// Blocks changed and not sent, and the changed blocks of large files that wait for the uploader.
     pub unsent: AtomicU32,
     pub waiting: Mutex<Vec<u32>>,
+    /// How many of these can be made again, and wait longer.
+    pub resting: AtomicU32,
     /// Blocks that arrived and are not in the journal yet: a number for each arrival, and whether the content is on the disk.
     arrived: Mutex<HashMap<u32, (u64, bool)>>,
     arrivals: AtomicU64,
@@ -276,7 +278,7 @@ impl Cache {
             store, journal, list, dir: dir.into(), small, large: Default::default(), t: Table::new(MAX_BLOCKS)?, met: Table::new(MAX_BLOCKS / GROUP as usize / 64)?, land: std::array::from_fn(|_| Mutex::new(())), order: vec![],
             clock: 1.into(), share: ((budget / BLOCK / 2) as u32).into(), third: std::env::var("ATTIC_APART").ok().and_then(|s| s.parse().ok()).unwrap_or(APART).max(3) / 3, began: Instant::now(), waiters: Default::default(), predict: Default::default(), guard: RwLock::new(()), pinned: Default::default(), shown: Default::default(), mount: OnceLock::new(),
             prefetch_slots: Arc::new(Semaphore::new(8)), small_slots: Arc::new(Semaphore::new(48)), rt, count: 0.into(), loose: 0.into(), blind: 0.into(), readers: 0.into(), lone: 0.into(), missed: 0.into(), budget: (budget / BLOCK).max(16) as u32, limit: ((budget / BLOCK).max(16) as u32).into(), low: false.into(), stuck: false.into(),
-            evicting: false.into(), learn, unsent: 0.into(), waiting: Default::default(), arrived: Default::default(), arrivals: 0.into(), written: Default::default(), doomed: Default::default(),
+            evicting: false.into(), learn, unsent: 0.into(), waiting: Default::default(), resting: 0.into(), arrived: Default::default(), arrivals: 0.into(), written: Default::default(), doomed: Default::default(),
             stalls: 0.into(), fetched: 0.into(), pieces: 0.into(),
         })
     }

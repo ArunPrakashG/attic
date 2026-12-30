@@ -159,6 +159,8 @@ pub struct Drive {
     limits: Limits,
     /// The bucket still has a lot of deleted content.
     messy: AtomicBool,
+    /// Since when, and for which folders and large files (by first block), it is known whether they can be made again.
+    made: Mutex<(u32, HashMap<u32, bool>, HashMap<u32, bool>)>,
     /// The last log object when the bucket was put in order, plus one.
     tidied: AtomicU32,
     pub sending: tokio::sync::Mutex<()>,
@@ -184,6 +186,8 @@ const FLYING: usize = 64;
 /// Seconds a file must rest before it is sent, and the least time between two uploads of the same block.
 const REST: u32 = 3;
 const AGAIN: u32 = 60;
+/// And before content that a program can make again goes, such as a build. The next build often replaces it by then.
+const LATER: u32 = 600;
 
 impl Drive {
     pub async fn open(store: Arc<Store>, dir: &Path, budget: u64, learn: bool, list_mb: u32) -> io::Result<Drive> {
@@ -309,7 +313,7 @@ impl Drive {
         let d = Drive {
             tree: RwLock::new(Tree::new(list)), cache: Arc::new(cache), journal: journal.clone(), store, bufs: Default::default(), nbufs: 0.into(),
             packs: Mutex::new(Packs { sealed: packs.into_iter().collect(), ..Default::default() }), marks: Mutex::new(m), opens: Default::default(), walks: Default::default(), strolls: Default::default(), changed: Default::default(),
-            often: Default::default(), last_commit: 0.into(), limits, messy: false.into(), tidied: 0.into(), sending: Default::default(), flying: tokio::sync::Semaphore::new(FLYING), dir: dir.into(), _lock: lock,
+            often: Default::default(), last_commit: 0.into(), limits, messy: false.into(), made: Default::default(), tidied: 0.into(), sending: Default::default(), flying: tokio::sync::Semaphore::new(FLYING), dir: dir.into(), _lock: lock,
         };
         if !clean {
             // An object of the program that crashed may still arrive in the bucket. Its number is not used again.
@@ -1173,8 +1177,9 @@ impl Drive {
     pub fn status(&self, line: &str) -> String {
         let c = &self.cache;
         let mb = c.unsent.load(Relaxed);
+        let resting = match c.resting.load(Relaxed).min(mb) { 0 => String::new(), n => format!("build results that wait up to {} minutes: {n} MB\n", LATER / 60) };
         let files = { let m = self.marks.lock().unwrap(); m.nodes.len() + m.going.0.len() };
-        format!("{line}\nchanges not sent: {mb} MB, {files} items\nkept on this PC: {} of {} MB\n", c.held(), c.limit.load(Relaxed))
+        format!("{line}\nchanges not sent: {mb} MB, {files} items\nkept on this PC: {} of {} MB\n{resting}", c.held(), c.limit.load(Relaxed))
     }
     pub fn all_sent(&self) -> bool {
         let m = self.marks.lock().unwrap();
@@ -1235,21 +1240,52 @@ impl Drive {
         let me = self.clone();
         let mut ready = tokio::task::spawn_blocking(move || me.seal_packs(now, hurry)).await.map_err(Error::other)??;
         let packed = ready.len();
-        self.cache.waiting.lock().unwrap().retain(|&b| {
+        let (mut left, mut resting) = (vec![], 0);
+        for b in std::mem::take(&mut *self.cache.waiting.lock().unwrap()) {
             let x = self.cache.at(b);
             if x.dirty.load(Acquire) != DIRTY {
-                return false;
+                continue;
             }
             let (wrote, sent) = (x.wrote.load(Relaxed), x.sent.load(Relaxed));
-            let go = !going.contains(&b) && (hurry || wrote + REST <= now && (sent == 0 || sent + AGAIN <= now));
-            if go {
-                ready.push(b);
-            }
-            !go
-        });
+            let rested = wrote + REST <= now && (sent == 0 || sent + AGAIN <= now);
+            let later = !hurry && rested && wrote + LATER > now && self.cache.key_of(b).is_some_and(|(first, _)| self.can_be_made_again(first, now));
+            resting += later as u32;
+            if !going.contains(&b) && (hurry || rested && !later) { ready.push(b) } else { left.push(b) }
+        }
+        self.cache.waiting.lock().unwrap().extend(left);
+        self.cache.resting.store(resting, Relaxed);
         ready[packed..].sort_unstable();
         ready.dedup();
         Ok(ready)
+    }
+    /// Whether a large file is in a folder that a program marked with CACHEDIR.TAG (https://bford.info/cachedir/).
+    fn can_be_made_again(&self, first: u32, now: u32) -> bool {
+        let mut known = self.made.lock().unwrap();
+        if known.0 + 30 < now {
+            *known = (now, HashMap::new(), HashMap::new());
+        }
+        if let Some(&x) = known.2.get(&first) {
+            return x;
+        }
+        let t = self.tree.read().unwrap();
+        let mut dir = t.list.owner(first).and_then(|id| t.get(id)).map_or(NONE, |n| n.parent);
+        let mut path = vec![];
+        let marked = loop {
+            if dir == NONE {
+                break false;
+            }
+            if let Some(&x) = known.1.get(&dir) {
+                break x;
+            }
+            path.push(dir);
+            if t.lookup(dir, b"CACHEDIR.TAG").is_some() {
+                break true;
+            }
+            dir = if dir == ROOT { NONE } else { t.get(dir).map_or(NONE, |n| n.parent) };
+        };
+        known.1.extend(path.into_iter().map(|d| (d, marked)));
+        known.2.insert(first, marked);
+        marked
     }
     fn is_packed(&self, b: u32) -> bool {
         self.cache.key_of(b).is_none()
@@ -1439,6 +1475,7 @@ impl Drive {
             nodes = m.nodes.difference(&held).copied().collect::<Vec<_>>();
             nodes.sort_unstable(); // the order of the list on the disk
             if nodes.is_empty() && m.blocks.is_empty() {
+                self.last_commit.store(self.cache.seconds(), Relaxed); // the next look can wait
                 return Ok(false);
             }
             let mut v = vec![];

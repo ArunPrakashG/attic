@@ -44,10 +44,12 @@ jq -nc --arg ask "$1" --arg state "$state" --arg dir "$dir" --arg today "$(date 
   | ([$all, $used] | max) as $total
   | (([$total / 1e9 - 10, 0] | max) * $rate) as $bill
   | (if $total > 0 then $bill * $used / $total else 0 end) as $cost
-  | ($left.mb > 0 or $left.n > 0) as $sending
+  # Build results wait on purpose, so they do not count as an upload that is going on.
+  | (($lines[3] // "" | capture("^build results .*: (?<mb>[0-9]+) MB") | .mb | tonumber) // 0) as $resting
+  | (if $resting > 0 then $left.mb > $resting else $left.mb > 0 or $left.n > 0 end) as $sending
   | if $ask == "used" then
       {notice: "\($used | size) in \($items) \(if $items == 1 then "file" else "files and folders" end), \($kept.now | size) of it kept on this PC. \(
-        if $online | not then "Offline: " + $lines[0] + "." elif $sending then "Still uploading." else "Everything is uploaded." end)"}
+        if $online | not then "Offline: " + $lines[0] + "." elif $sending then "Still uploading." elif $resting > 0 then "Everything is uploaded, except \($resting * 1048576 | size) of build results that wait for a few minutes." else "Everything is uploaded." end)"}
     elif $ask == "cost" then
       {notice: "All your R2 buckets hold \($total | size). With 10 GB free that is about \($bill | money) a month, and Attic is \($cost | money) of it."}
     else
