@@ -3,6 +3,7 @@ mod drive;
 mod journal;
 mod list;
 mod lock;
+mod own;
 mod pack;
 mod store;
 mod tree;
@@ -534,6 +535,15 @@ fn main() -> io::Result<()> {
                     }
                     seen = now;
                     tokio::time::sleep(Duration::from_secs(45)).await;
+                }
+            });
+            let claimer = d.clone();
+            rt.spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if claimer.numbers().await.is_err() {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
                 }
             });
             let sender = d.clone();

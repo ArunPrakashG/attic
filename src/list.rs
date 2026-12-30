@@ -3,6 +3,7 @@
 //! open transaction. The journal has them too, so a crash loses nothing: the file falls back to the
 //! commit, and the journal that began with that commit is replayed.
 use crate::lock::{Mutex, MutexGuard};
+use crate::own::{Numbers, Range};
 use crate::tree::*;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -73,10 +74,13 @@ pub struct List {
     /// Files used last, with their names. It only changes while db is held.
     near: Vec<Mutex<Option<(u32, Node, Box<[u8]>)>>>,
     runs: Mutex<HashMap<u32, Arc<Vec<Run>>>>,
-    /// The next free block number, and the next free file number. File numbers are not used again while
-    /// the drive is mounted, because the kernel may still remember the old file.
+    /// All block numbers and file numbers in use on any computer are below these.
     pub next: AtomicU32,
-    next_id: AtomicU32,
+    pub next_id: AtomicU32,
+    /// The ones that this computer gives out. None is used twice, because the kernel, the bucket or another
+    /// computer may still remember what it stood for.
+    pub blocks: Numbers,
+    pub ids: Numbers,
     pub items: AtomicI64,
     /// How many of them are further names of a file.
     links: AtomicI64,
@@ -106,6 +110,9 @@ const JOURNAL: u32 = 0;
 const ITEMS: u32 = 1;
 const UNITS: u32 = 2;
 const INDEX: u32 = 3;
+const NEXT_ID: u32 = 4;
+const NEXT_BLOCK: u32 = 5;
+const NEXT_SEG: u32 = 6;
 
 impl Db {
     fn run(&self, sql: &str, p: impl rusqlite::Params) -> usize {
@@ -153,7 +160,7 @@ impl List {
         let links: i64 = db.one("SELECT count(*) FROM nodes WHERE mode=8192", [], |r| r.get(0)).unwrap_or(0);
         Ok(List {
             db: Mutex::new(db), slots: Table::new(MAX_BLOCKS)?, version: Table::new(MAX_BLOCKS / GROUP as usize)?, groups, near: (0..NEAR).map(|_| Mutex::new(None)).collect(),
-            runs: Default::default(), next: 0.into(), next_id: (last + 1).into(), items: items.into(), links: links.into(), units: units.into(),
+            runs: Default::default(), next: 0.into(), next_id: (last + 1).into(), blocks: Numbers::new(vec![]), ids: Numbers::new(vec![]), items: items.into(), links: links.into(), units: units.into(),
         })
     }
     fn db(&self) -> MutexGuard<'_, Db> {
@@ -170,9 +177,22 @@ impl List {
     pub fn set_index_seq(&self, n: u32) {
         self.db().set_meta(INDEX, n as i64);
     }
-    /// Puts everything up to now on the disk in one step. From here on, this journal counts.
-    pub fn commit(&self, journal: u32) -> io::Result<()> {
+    /// From here on, this computer gives out numbers from these ranges, after those it has used. Returns the next upload number.
+    pub fn number(&self, blocks: Vec<Range>, ids: Vec<Range>, next: u32) -> u32 {
         let db = self.db();
+        for (n, ranges, k, top) in [(&self.blocks, blocks, NEXT_BLOCK, next), (&self.ids, ids, NEXT_ID, self.next_id.load(Relaxed))] {
+            n.set(ranges);
+            // Without a note, the list is new or from before there were claims, and then all numbers so far are used.
+            n.used(match db.meta(k) as u32 { 0 => top, x => x }.saturating_sub(1));
+        }
+        db.meta(NEXT_SEG) as u32
+    }
+    /// Puts everything up to now on the disk in one step. From here on, this journal counts.
+    pub fn commit(&self, journal: u32, next_seg: u32) -> io::Result<()> {
+        let db = self.db();
+        db.set_meta(NEXT_ID, self.ids.next() as i64);
+        db.set_meta(NEXT_BLOCK, self.blocks.next() as i64);
+        db.set_meta(NEXT_SEG, next_seg as i64);
         db.set_meta(JOURNAL, journal as i64);
         db.set_meta(ITEMS, self.items.load(Relaxed));
         db.set_meta(UNITS, self.units.load(Relaxed));
@@ -226,11 +246,13 @@ impl List {
         }
         self.db().one("SELECT count(*) FROM nodes WHERE first=? AND mode=8192", [id], |r| r.get::<_, u32>(0)).unwrap_or(0) + 1
     }
-    pub fn create(&self, n: Node, name: &[u8]) -> u32 {
-        let id = self.next_id.fetch_add(1, Relaxed);
+    /// None when this computer has no number left for it.
+    pub fn create(&self, n: Node, name: &[u8]) -> Option<u32> {
+        let id = self.ids.take(1)?;
         let db = self.db();
+        self.next_id.fetch_max(id + 1, Relaxed);
         self.insert(&db, id, &n, name);
-        id
+        Some(id)
     }
     fn insert(&self, db: &Db, id: u32, n: &Node, name: &[u8]) {
         db.run("INSERT OR REPLACE INTO nodes VALUES(?, ?, ?, ?, ?, ?, ?, ?)", params![id, n.parent, n.mode, n.first, n.aux, n.size as i64, n.mtime, name]);
@@ -300,14 +322,16 @@ impl List {
         self.db().one("SELECT id FROM runs WHERE first=? LIMIT 1", [first], |r| r.get(0))
     }
     /// Block numbers for a large file, from its block k0 on. Without a first number, a new file starts here.
-    pub fn new_run(&self, id: u32, first: Option<u32>, k0: u32, count: u32) -> u32 {
+    /// None when this computer does not have that many left in a row.
+    pub fn new_run(&self, id: u32, first: Option<u32>, k0: u32, count: u32) -> Option<u32> {
         let db = self.db();
-        let b0 = self.next.fetch_add(count, AcqRel);
+        let b0 = self.blocks.take(count)?;
         let first = first.unwrap_or(b0);
         self.add_run(&db, first, id, Run { k0, b0, count });
-        first
+        Some(first)
     }
     fn add_run(&self, db: &Db, first: u32, id: u32, r: Run) {
+        self.next.fetch_max(r.b0 + r.count, AcqRel);
         db.run("INSERT OR REPLACE INTO runs VALUES(?, ?, ?, ?, ?)", params![r.b0, r.count, first, r.k0, id]);
         self.runs.lock().unwrap().remove(&first);
         self.stale(r.b0, r.count);
@@ -327,13 +351,14 @@ impl List {
         }
         v
     }
-    pub fn new_packed(&self) -> u32 {
+    pub fn new_packed(&self) -> Option<u32> {
         let db = self.db();
-        let b = self.next.fetch_add(1, AcqRel);
+        let b = self.blocks.take(1)?;
         self.is_packed(&db, b);
-        b
+        Some(b)
     }
     fn is_packed(&self, db: &Db, b: u32) {
+        self.next.fetch_max(b + 1, AcqRel);
         db.run("INSERT OR IGNORE INTO blocks VALUES(?, 0, 0, 0, 0, NULL)", [b]);
         self.stale(b, 1);
     }
@@ -346,6 +371,7 @@ impl List {
         self.set_loc_in(&db, b, l, cuts);
     }
     fn set_loc_in(&self, db: &Db, b: u32, l: Loc, cuts: Cuts) {
+        self.next.fetch_max(b + 1, AcqRel);
         let c: Option<Vec<u8>> = (cuts[0] != 0).then(|| cuts.iter().flat_map(|x| x.to_le_bytes()).collect());
         db.run("INSERT OR REPLACE INTO blocks VALUES(?, ?, ?, ?, ?, ?)", params![b, l.seg, l.off, l.clen, l.rlen, c]);
         self.stale(b, 1);
@@ -508,6 +534,27 @@ impl List {
             }
         }
         fixed
+    }
+
+    /// Another entry with the same name in the same folder.
+    pub fn twice(&self, id: u32) -> Option<u32> {
+        let (n, name) = self.row(id)?;
+        self.db().one("SELECT id FROM nodes WHERE parent=? AND name=? AND id!=? AND id!=0", params![n.parent, name, id], |r| r.get(0))
+    }
+    /// Another computer wrote the listing in the bucket anew. Its parts take the place of those known here; the ones
+    /// that hold something changed since the old listing count as changed.
+    pub fn adopt(&self, seq: u32, parts: &[(u32, u32, u64, u32)]) {
+        let old = self.changed_parts();
+        let end = |kind, lo| parts.iter().filter(|p| p.0 == kind && p.1 > lo).map(|p| p.1).min().unwrap_or(u32::MAX);
+        {
+            let db = self.db();
+            db.run("DELETE FROM parts", []);
+            for &(kind, lo, name, n) in parts {
+                let changed = old.iter().any(|&(k, a, z)| k == kind && a < end(kind, lo) && lo < z);
+                db.run("INSERT INTO parts VALUES(?, ?, ?, ?, ?)", params![kind, lo, name as i64, n, changed as u32]);
+            }
+        }
+        self.set_index_seq(seq);
     }
 
     /// Notes that these files or places differ from what the listing in the bucket says.

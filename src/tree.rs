@@ -3,6 +3,7 @@
 //! in the log objects that go to the bucket, and in the full listing. The last record about something wins.
 use crate::list::List;
 use crate::lock::Mutex;
+use crate::own::Own;
 use std::collections::HashMap;
 use std::io::{self, Error, ErrorKind};
 use std::sync::Arc;
@@ -216,6 +217,8 @@ const UPTO: u8 = 18;
 // In the bucket too:
 const CUTS: u8 = 16;
 const PART: u8 = 17;
+const OWN: u8 = 19;
+const DID: u8 = 20;
 
 pub enum Rec<'a> {
     Node { id: u32, node: Node, name: &'a [u8] },
@@ -245,7 +248,15 @@ pub enum Rec<'a> {
     /// Follows Sync or Saved: the mark speaks only of what is before this place in the journal.
     Upto(u64),
     Boot(u128),
+    /// Numbers that one computer may use. Versions from before there were claims stop at this record.
+    Own(Own),
+    /// What a program changed about a file: see WROTE and the others. Other computers need it when they changed the same file.
+    Did(u32, u8),
 }
+/// The content, the place in the folders, or the time and permissions.
+pub const WROTE: u8 = 1;
+pub const MOVED: u8 = 2;
+pub const SET: u8 = 4;
 
 impl Rec<'_> {
     pub fn put(&self, v: &mut Vec<u8>) {
@@ -277,6 +288,8 @@ impl Rec<'_> {
             Rec::Sent => w(SENT, &[]),
             Rec::Sync => w(SYNC, &[]),
             Rec::Upto(p) => w(UPTO, &[p as u32, (p >> 32) as u32]),
+            Rec::Own(o) => w(OWN, &[o.who as u32, (o.who >> 32) as u32, o.of[0][0], o.of[0][1], o.of[1][0], o.of[1][1], o.of[2][0], o.of[2][1]]),
+            Rec::Did(id, what) => w(DID, &[id, what as u32]),
             Rec::Boot(x) => w(BOOT, &[x as u32, (x >> 32) as u32, (x >> 64) as u32, (x >> 96) as u32]),
         }
     }
@@ -288,7 +301,7 @@ impl Rec<'_> {
         while p < data.len() {
             let tag = data[p];
             p += 1;
-            let words = match tag { NODE => 4, DEAD | DIRTY | HERE | GONE => 1, RUN | BOOT => 4, UPTO => 2, LOC | COUNT | PART => 5, SEG => 2, DATA => 3, CUTS => 9, CUT | SENT | SYNC | SAVED => 0, _ => return Err(bad()) };
+            let words = match tag { NODE => 4, DEAD | DIRTY | HERE | GONE => 1, RUN | BOOT => 4, UPTO => 2, LOC | COUNT | PART => 5, SEG | DID => 2, DATA => 3, CUTS => 9, OWN => 8, CUT | SENT | SYNC | SAVED => 0, _ => return Err(bad()) };
             let s = data.get(p..p + words * 4).ok_or_else(bad)?;
             p += words * 4;
             let w = |i: usize| u32::from_le_bytes(s[i * 4..i * 4 + 4].try_into().unwrap());
@@ -321,6 +334,8 @@ impl Rec<'_> {
                 SENT => Rec::Sent,
                 SYNC => Rec::Sync,
                 SAVED => Rec::Saved,
+                OWN => Rec::Own(Own { who: w(0) as u64 | (w(1) as u64) << 32, of: std::array::from_fn(|k| [w(2 + k * 2), w(3 + k * 2)]) }),
+                DID => Rec::Did(w(0), w(1) as u8),
                 UPTO => Rec::Upto(w(0) as u64 | (w(1) as u64) << 32),
                 DATA => {
                     let data = data.get(p..p + w(2) as usize).ok_or_else(bad)?;

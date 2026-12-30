@@ -43,7 +43,7 @@ fn hex(b: &[u8]) -> String {
 }
 
 /// UTC date and time as S3 signatures want them: 20260131 and 20260131T235959Z.
-fn stamps(secs: u64) -> (String, String) {
+pub fn stamps(secs: u64) -> (String, String) {
     let (days, s) = ((secs / 86400) as i64, secs % 86400);
     // Days to a calendar date, counting years from March so that leap days come last.
     let z = days + 719468;
@@ -153,14 +153,14 @@ impl Store {
         let body = Bytes::from(body);
         self.puts.fetch_add(1, Relaxed);
         if only_new {
-            return self.put_tries(key, body, true).await; // the second one would find the first
+            return self.put_tries(key, body, Some(("if-none-match", "*"))).await; // the second one would find the first
         }
         let size = (body.len() as u64 >> 20) + 1;
         let usual = self.usual_up.load(Relaxed);
         let late = Duration::from_micros((usual * 4 * size).clamp(4_000_000, 60_000_000));
         let once = async || {
             let t = std::time::Instant::now();
-            (self.put_tries(key, body.clone(), false).await, t.elapsed().as_micros() as u64 / size)
+            (self.put_tries(key, body.clone(), None).await, t.elapsed().as_micros() as u64 / size)
         };
         let (mut going, mut n) = (FuturesUnordered::from_iter([once()]), 1);
         loop {
@@ -179,17 +179,22 @@ impl Store {
             }
         }
     }
-    async fn put_tries(&self, key: &str, body: Bytes, only_new: bool) -> io::Result<()> {
+    /// Replaces an object, but only the version with this tag. Another one there is an error of kind AlreadyExists.
+    pub async fn replace(&self, key: &str, body: Vec<u8>, tag: &str) -> io::Result<()> {
+        self.puts.fetch_add(1, Relaxed);
+        self.put_tries(key, body.into(), Some(("if-match", tag))).await
+    }
+    async fn put_tries(&self, key: &str, body: Bytes, only: Option<(&str, &str)>) -> io::Result<()> {
         // Long enough for a line of 1 Mbps.
         let limit = Duration::from_secs(30 + body.len() as u64 / 100_000);
         let mut last = None;
         for i in 0..4u32 {
             let mut r = self.sign("PUT", key, None, self.up.put(format!("{}/{key}", self.base))).timeout(limit);
-            if only_new {
-                r = r.header("if-none-match", "*");
+            if let Some((when, tag)) = only {
+                r = r.header(when, tag);
             }
             match r.body(body.clone()).send().await {
-                Ok(r) if only_new && r.status().as_u16() == 412 => return Err(Error::new(io::ErrorKind::AlreadyExists, format!("{key} exists"))),
+                Ok(r) if only.is_some() && r.status().as_u16() == 412 => return Err(Error::new(io::ErrorKind::AlreadyExists, format!("{key} exists"))),
                 Ok(r) => match r.error_for_status() {
                     Ok(_) => return Ok(()),
                     Err(x) => last = Some(x),
@@ -202,14 +207,20 @@ impl Store {
     }
     /// A whole object. One that does not exist is an error of kind NotFound.
     pub async fn get(&self, key: &str) -> io::Result<Bytes> {
+        self.get_tagged(key).await.map(|x| x.0)
+    }
+    /// The same, and the tag of this version, for replace().
+    pub async fn get_tagged(&self, key: &str) -> io::Result<(Bytes, String)> {
         self.gets.fetch_add(1, Relaxed);
         let r = self.sign("GET", key, None, self.http.get(format!("{}/{key}", self.base))).send().await.map_err(e)?;
         if r.status().as_u16() == 404 {
             return Err(Error::new(io::ErrorKind::NotFound, format!("{key} does not exist")));
         }
-        let b = r.error_for_status().map_err(e)?.bytes().await.map_err(e)?;
+        let r = r.error_for_status().map_err(e)?;
+        let tag = r.headers().get("etag").and_then(|t| t.to_str().ok()).unwrap_or_default().to_string();
+        let b = r.bytes().await.map_err(e)?;
         self.bytes.fetch_add(b.len() as u64, Relaxed);
-        Ok(b)
+        Ok((b, tag))
     }
     pub async fn delete(&self, key: &str) -> io::Result<()> {
         self.sign("DELETE", key, None, self.up.delete(format!("{}/{key}", self.base))).timeout(Duration::from_secs(30))

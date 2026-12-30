@@ -5,6 +5,7 @@ use crate::cache::*;
 use crate::journal::Journal;
 use crate::list::*;
 use crate::lock::{Mutex, MutexGuard, RwLock};
+use crate::own::*;
 use crate::store::Store;
 use crate::tree::*;
 use futures_util::StreamExt;
@@ -79,7 +80,6 @@ fn path_of(t: &Tree, id: u32, dirs: &mut HashMap<u32, Vec<u8>>) -> Vec<u8> {
 struct Marks {
     drive: u64,
     seq: u32,
-    seg: u32,
     nodes: HashSet<u32>,
     /// One of them that was not fully sent when somebody last looked.
     waits_for: u32,
@@ -104,14 +104,16 @@ pub struct Limits {
     notes: u64,
     /// Seconds without changes after which the bucket is put in order in any case.
     rest: u32,
+    /// How many numbers of each kind this computer claims at a time.
+    claim: [u32; 3],
 }
 impl Limits {
     pub fn new(list_mb: u32) -> Limits {
         if std::env::var_os("ATTIC_SMALL").is_some() {
-            return Limits { list_mb: 1, groups: 2, logs: 3, waste: 1 << 20, notes: 200 << 10, rest: 5 };
+            return Limits { list_mb: 1, groups: 2, logs: 3, waste: 1 << 20, notes: 200 << 10, rest: 5, claim: [4000, 2000, 600] };
         }
         // A quarter of the memory goes to the places of blocks, 4 KiB for each 64 of them.
-        Limits { list_mb: list_mb - list_mb / 4, groups: (list_mb as usize) << 6, logs: 50, waste: 256 << 20, notes: 8 << 20, rest: 600 }
+        Limits { list_mb: list_mb - list_mb / 4, groups: (list_mb as usize) << 6, logs: 50, waste: 256 << 20, notes: 8 << 20, rest: 600, claim: [1 << 20, 1 << 22, 1 << 20] }
     }
 }
 /// Whether so little of a packed block is still in use that its files are better packed anew.
@@ -165,6 +167,12 @@ pub struct Drive {
     tidied: AtomicU32,
     pub sending: tokio::sync::Mutex<()>,
     flying: tokio::sync::Semaphore,
+    /// The claims of this computer, the numbers for uploads, and how many block numbers a file needs that has to wait for them.
+    mine: tokio::sync::Mutex<Mine>,
+    segs: Numbers,
+    short: AtomicU32,
+    /// This computer's name for itself on this drive.
+    who: u64,
     dir: PathBuf,
     _lock: File,
 }
@@ -203,6 +211,11 @@ impl Drive {
         let limits = Limits::new(list_mb.max(4));
         let list = Arc::new(List::open(dir, limits.list_mb, limits.groups)?);
         let (mut m, mut next, number) = (Marks::default(), 0, list.journal());
+        // A new list does not know which numbers this computer used, so it starts over with new ones.
+        let mut mine = if number > 0 { Mine::read(dir)? } else { Mine::new(dir)? };
+        let segs = Numbers::new(mine.ranges(SEGS));
+        list.blocks.set(mine.ranges(BLOCKS));
+        list.ids.set(mine.ranges(IDS));
         // Content that a power cut kept in the journal only.
         let mut saved: Vec<(u32, u32, Vec<u8>)> = vec![];
         // Records since the last mark; the ones before it were in the log object under way.
@@ -216,11 +229,16 @@ impl Drive {
                 list.apply(r);
                 match *r {
                     Rec::Node { id, .. } | Rec::Dead(id) => {
+                        list.ids.used(id);
                         m.nodes.insert(id);
                         touched.0.insert(id);
                     }
-                    Rec::Run(_, r) => next = next.max(r.b0 + r.count),
+                    Rec::Run(_, r) => {
+                        list.blocks.used(r.b0 + r.count - 1);
+                        next = next.max(r.b0 + r.count);
+                    }
                     Rec::Loc(b, _) => {
+                        list.blocks.used(b);
                         m.blocks.insert(b);
                         touched.1.insert(b);
                         next = next.max(b + 1);
@@ -230,10 +248,14 @@ impl Drive {
                     }
                     Rec::Seg(s, _) => {
                         m.new_segs.insert(s);
-                        m.seg = m.seg.max(s + 1);
+                        segs.used(s);
                     }
-                    Rec::Count { drive, seq, seg, block } => (m.drive, m.seq, m.seg, next) = (drive, seq, m.seg.max(seg), next.max(block)),
+                    Rec::Count { drive, seq, seg, block } => {
+                        segs.used(seg.saturating_sub(1));
+                        (m.drive, m.seq, next) = (drive, seq, next.max(block));
+                    }
                     Rec::Dirty(b) => {
+                        list.blocks.used(b);
                         state.insert(b, (true, true));
                         next = next.max(b + 1);
                     }
@@ -261,15 +283,7 @@ impl Drive {
             let look = tokio::time::timeout(Duration::from_millis(1500), store.get(&log_name(m.seq + 1))).await;
             if let Ok(Ok(theirs)) = look {
                 if m.nodes.is_empty() && m.blocks.is_empty() && state.values().all(|s| !s.1) {
-                    eprintln!("another computer changed this drive; reading its listing again");
-                    drop(list);
-                    for f in ["list", "list-wal", "list-shm"] {
-                        if let Err(x) = fs::remove_file(dir.join(f)) && x.kind() != ErrorKind::NotFound {
-                            return Err(x);
-                        }
-                    }
-                    drop(lock);
-                    return Box::pin(Drive::open(store, dir, budget, learn, list_mb)).await;
+                    return Self::start_over(store, dir, budget, learn, list_mb, list, lock).await;
                 }
                 // Our own object can be there without us knowing, when the reply was lost in a crash.
                 if !is_ours(&unseal(&theirs)?, m.drive, m.seq + 1, &fs::read(dir.join("sending")).unwrap_or_default()) {
@@ -278,9 +292,29 @@ impl Drive {
                 m.seq += 1;
             }
         } else {
-            (m.drive, m.seq, m.seg, next) = load(&store, &list, &mut touched).await?;
+            let (drive, seq, seg, block, made) = load(&store, &list, &mut touched).await?;
+            (m.drive, m.seq, next) = (drive, seq, block);
+            list.next.fetch_max(next, Relaxed);
+            let used = [list.next.load(Relaxed), list.next_id.load(Relaxed), seg];
+            mine.claim(&store, dir, limits.claim, used, limits.claim, made).await?;
         }
-        list.next.store(next, Relaxed);
+        list.next.fetch_max(next, Relaxed);
+        segs.used(list.number(mine.ranges(BLOCKS), mine.ranges(IDS), next).saturating_sub(1));
+        segs.set(mine.ranges(SEGS));
+        if mine.claims.is_empty() {
+            // This drive is from before there were claims. Without a connection that waits until something is sent.
+            let used = [list.blocks.next(), list.ids.next(), segs.next()];
+            let r = tokio::time::timeout(Duration::from_millis(3000), mine.claim(&store, dir, limits.claim, used, limits.claim, true)).await;
+            if let Ok(Err(x)) = r && x.kind() == ErrorKind::AlreadyExists {
+                if !m.nodes.is_empty() || !m.blocks.is_empty() || state.values().any(|s| s.1) {
+                    return Err(Error::other("another computer changed this drive, and there are changes here that were not sent; not mounting, so that nothing gets lost"));
+                }
+                return Self::start_over(store, dir, budget, learn, list_mb, list, lock).await;
+            }
+            list.blocks.set(mine.ranges(BLOCKS));
+            list.ids.set(mine.ranges(IDS));
+            segs.set(mine.ranges(SEGS));
+        }
         touched.0.extend(list.finish(&touched.0));
         list.changed(FILES, touched.0.into_iter());
         list.changed(PLACES, touched.1.into_iter());
@@ -313,11 +347,11 @@ impl Drive {
         let d = Drive {
             tree: RwLock::new(Tree::new(list)), cache: Arc::new(cache), journal: journal.clone(), store, bufs: Default::default(), nbufs: 0.into(),
             packs: Mutex::new(Packs { sealed: packs.into_iter().collect(), ..Default::default() }), marks: Mutex::new(m), opens: Default::default(), walks: Default::default(), strolls: Default::default(), changed: Default::default(),
-            often: Default::default(), last_commit: 0.into(), limits, messy: false.into(), made: Default::default(), tidied: 0.into(), sending: Default::default(), flying: tokio::sync::Semaphore::new(FLYING), dir: dir.into(), _lock: lock,
+            often: Default::default(), last_commit: 0.into(), limits, messy: false.into(), made: Default::default(), tidied: 0.into(), sending: Default::default(), flying: tokio::sync::Semaphore::new(FLYING), who: mine.who, mine: tokio::sync::Mutex::new(mine), segs, short: 0.into(), dir: dir.into(), _lock: lock,
         };
         if !clean {
             // An object of the program that crashed may still arrive in the bucket. Its number is not used again.
-            d.marks.lock().unwrap().seg += 256;
+            d.segs.skip(256);
         }
         if clean {
             journal.begin();
@@ -329,6 +363,43 @@ impl Drive {
         Ok(d)
     }
 
+    /// Opens the drive once more with the listing from the bucket.
+    async fn start_over(store: Arc<Store>, dir: &Path, budget: u64, learn: bool, list_mb: u32, list: Arc<List>, lock: File) -> io::Result<Drive> {
+        eprintln!("another computer changed this drive; reading its listing again");
+        drop(list);
+        for f in ["list", "list-wal", "list-shm"] {
+            if let Err(x) = fs::remove_file(dir.join(f)) && x.kind() != ErrorKind::NotFound {
+                return Err(x);
+            }
+        }
+        drop(lock);
+        Box::pin(Drive::open(store, dir, budget, learn, list_mb)).await
+    }
+    /// Claims more numbers when few are left. Nothing may be sent before the first claim, because another
+    /// computer could be using the same numbers.
+    pub async fn numbers(&self) -> io::Result<()> {
+        let list = &self.cache.list;
+        let (left, short) = ([list.blocks.left(), list.ids.left(), self.segs.left()], self.short.load(Acquire));
+        let mut m = self.mine.lock().await;
+        let mut want = std::array::from_fn(|k| if left[k] < self.limits.claim[k] / 4 { self.limits.claim[k] } else { 0 });
+        if short > list.blocks.left() {
+            want[BLOCKS] = self.limits.claim[BLOCKS].max(short.saturating_mul(2).min(short.saturating_add(1 << 20)));
+        }
+        if m.claims.is_empty() || want != [0; 3] {
+            let had = m.claims.is_empty();
+            let used = [list.blocks.next(), list.ids.next(), self.segs.next()];
+            m.claim(&self.store, &self.dir, want, used, self.limits.claim, had).await?;
+            list.blocks.set(m.ranges(BLOCKS));
+            list.ids.set(m.ranges(IDS));
+            self.segs.set(m.ranges(SEGS));
+        }
+        self.short.try_update(AcqRel, Acquire, |n| (n <= list.blocks.left()).then_some(0)).ok();
+        Ok(())
+    }
+    /// Says who wrote something in the bucket. Versions that know nothing of claims stop at it.
+    fn sign(&self) -> Rec<'static> {
+        Rec::Own(Own { who: self.who, of: [[0; 2]; 3] })
+    }
     /// Commits the list and starts a new journal. The caller makes sure that nothing is being sent. end: this is the last step of a clean stop.
     fn checkpoint(&self, end: bool) -> io::Result<()> {
         // Most of the content goes to the disk before anyone has to wait for it.
@@ -350,7 +421,7 @@ impl Drive {
         let mut v = vec![];
         {
             let m = self.marks.lock().unwrap();
-            Rec::Count { drive: m.drive, seq: m.seq, seg: m.seg, block: t.list.next.load(Acquire) }.put(&mut v);
+            Rec::Count { drive: m.drive, seq: m.seq, seg: self.segs.next(), block: t.list.next.load(Acquire) }.put(&mut v);
             Rec::Cut.put(&mut v);
             Rec::Sent.put(&mut v);
             m.nodes.iter().chain(&m.going.0).for_each(|&id| t.put_node(&mut v, id));
@@ -366,7 +437,7 @@ impl Drive {
                 }
             }
         }
-        self.journal.turn(&v, end, |n| t.list.commit(n))?;
+        self.journal.turn(&v, end, |n| t.list.commit(n, self.segs.next()))?;
         if !end {
             self.journal.begin();
         }
@@ -514,37 +585,49 @@ impl Drive {
                     self.tree.write().unwrap().change(id, |n| (n.size, n.mtime) = (size, now()));
                     return Ok(true);
                 }
-                self.grow_up(&mut bufs, id, end)?;
+                if !self.grow_up(&mut bufs, id, end)? {
+                    return Ok(false);
+                }
             }
         }
         let _g = self.cache.guard.read().unwrap();
         self.write_large(id, off, data)
     }
-    /// Gives a small file, whose content is in memory, blocks of its own.
-    fn grow_up(&self, bufs: &mut Bufs, id: u32, size: u64) -> Res<()> {
-        let data = bufs.remove(&id).map(|b| b.data).unwrap_or_default();
-        self.nbufs.store(bufs.len(), Release);
+    /// Gives a small file, whose content is in memory, blocks of its own. False when it has to wait for block numbers.
+    fn grow_up(&self, bufs: &mut Bufs, id: u32, size: u64) -> Res<bool> {
         let _g = self.cache.guard.read().unwrap();
         {
             let t = self.tree.write().unwrap();
-            let first = t.list.new_run(id, None, 0, (size.div_ceil(BLOCK) as u32).max(16));
+            let count = (size.div_ceil(BLOCK) as u32).max(16);
+            let Some(first) = t.list.new_run(id, None, 0, count) else {
+                self.short.fetch_max(count, AcqRel);
+                return Ok(false);
+            };
             t.change(id, |n| n.make_large(first));
             // The size stays what it was; writing the content below keeps it that way.
             self.log(&t, &[id]);
         }
+        let data = bufs.remove(&id).map(|b| b.data).unwrap_or_default();
+        self.nbufs.store(bufs.len(), Release);
         if !data.is_empty() {
             self.write_large(id, 0, &data)?;
         }
-        Ok(())
+        Ok(true)
     }
-    /// Makes sure a large file has blocks up to a size.
-    fn make_room(&self, t: &Tree, id: u32, size: u64) {
-        let Some(n) = t.get(id) else { return };
+    /// Makes sure a large file has blocks up to a size. False when it has to wait for block numbers.
+    fn make_room(&self, t: &Tree, id: u32, size: u64) -> bool {
+        let Some(n) = t.get(id) else { return true };
         let (have, need) = (t.room(&n), size.div_ceil(BLOCK) as u32);
         if need > have {
-            t.list.new_run(id, Some(n.first), have, (need - have).max(have.min(1 << 16)));
+            let count = need - have;
+            let more = |count| t.list.new_run(id, Some(n.first), have, count);
+            if more(count.max(have.min(1 << 16))).or_else(|| more(count)).is_none() {
+                self.short.fetch_max(count, AcqRel);
+                return false;
+            }
             self.log(t, &[id]);
         }
+        true
     }
     /// The caller holds the guard.
     fn write_large(&self, id: u32, off: u64, data: &[u8]) -> Res<bool> {
@@ -558,7 +641,9 @@ impl Drive {
             Some(p) => p,
             None => {
                 let t = self.tree.write().unwrap();
-                self.make_room(&t, id, end);
+                if !self.make_room(&t, id, end) {
+                    return Ok(false);
+                }
                 let n = t.get(id).ok_or(libc::ENOENT)?;
                 Self::pieces(&t, &n, off, data.len())
             }
@@ -578,6 +663,9 @@ impl Drive {
     }
     /// Waits for room and fetches the blocks that a write changes only in part.
     pub async fn ready_to_write(&self, id: u32, off: u64, len: usize) -> Res<()> {
+        if self.short.load(Acquire) > 0 {
+            self.numbers().await.map_err(|_| libc::ENOSPC)?;
+        }
         let mut waited = 0;
         let mut left = self.cache.unsent.load(Relaxed);
         while self.cache.full() {
@@ -610,7 +698,7 @@ impl Drive {
             p.seal(lane);
         }
         if p.open[lane].is_none() {
-            let b = self.cache.new_packed();
+            let b = self.cache.new_packed().ok_or(libc::ENOSPC)?;
             if !self.cache.write(b, 0, data).map_err(io_err)? {
                 return Err(libc::EIO);
             }
@@ -678,7 +766,9 @@ impl Drive {
                 self.tree.write().unwrap().change(id, |n| (n.size, n.mtime) = (size, now()));
                 return Ok(true);
             }
-            self.grow_up(&mut bufs, id, size)?;
+            if !self.grow_up(&mut bufs, id, size)? {
+                return Ok(false);
+            }
         }
         let read_directly = self.cache.pinned.lock().unwrap().contains(&n.first) && n.is_large();
         if size == 0 && !read_directly {
@@ -717,7 +807,9 @@ impl Drive {
             self.cache.file(n.first).and_then(|f| f.set_len(size)).map_err(io_err)?;
         }
         let t = self.tree.write().unwrap();
-        self.make_room(&t, id, size);
+        if !self.make_room(&t, id, size) {
+            return Ok(false);
+        }
         t.change(id, |n| (n.size, n.mtime) = (size, now()));
         self.log(&t, &[id]);
         Ok(true)
@@ -762,7 +854,7 @@ impl Drive {
             if t.lookup(dir, name).is_some() {
                 return Err(libc::EEXIST);
             }
-            let id = t.list.create(Node { mode, parent: dir, mtime: now(), ..Default::default() }, name);
+            let id = t.list.create(Node { mode, parent: dir, mtime: now(), ..Default::default() }, name).ok_or(libc::ENOSPC)?;
             t.change(dir, |n| n.mtime = now());
             self.log(&t, &[id, dir]);
             id
@@ -797,7 +889,7 @@ impl Drive {
         if t.lookup(dir, name).is_some() {
             return Err(libc::EEXIST);
         }
-        let e = t.list.create(Node { mode: LINK, parent: dir, first: id, ..Default::default() }, name);
+        let e = t.list.create(Node { mode: LINK, parent: dir, first: id, ..Default::default() }, name).ok_or(libc::ENOSPC)?;
         t.change(dir, |n| n.mtime = now());
         self.log(&t, &[e, dir]);
         Ok(())
@@ -1193,6 +1285,7 @@ impl Drive {
     /// Sends what is ready. hurry: do not wait for files to rest. Returns whether anything was sent.
     pub async fn send(self: &Arc<Self>, hurry: bool) -> io::Result<bool> {
         let _one = self.sending.lock().await;
+        self.numbers().await?;
         // The blocks on their way. One that changes meanwhile waits for its turn: whichever upload arrived last would count.
         let mut going = HashSet::new();
         let mut queue = self.ready_to_send(hurry, &going).await?;
@@ -1393,13 +1486,12 @@ impl Drive {
         if parts.is_empty() {
             return Ok(());
         }
-        let seg = {
-            let mut m = self.marks.lock().unwrap();
-            m.seg += 1;
-            m.seg - 1
-        };
         let size = body.len() as u32;
-        if let Err(x) = self.store.put(&format!("seg/{seg:08}"), body, false).await {
+        let (seg, sent) = match self.segs.take(1) {
+            Some(seg) => (seg, self.store.put(&format!("seg/{seg:08}"), body, false).await),
+            None => (0, Err(Error::other("no number is left for the next upload"))),
+        };
+        if let Err(x) = sent {
             parts.iter().for_each(|&(b, ..)| {
                 self.cache.not_sent(b);
                 if self.is_packed(b) {
@@ -1484,7 +1576,8 @@ impl Drive {
             }
             let mut v = vec![];
             (seq, drive) = (m.seq + 1, m.drive);
-            Rec::Count { drive, seq, seg: m.seg, block: self.cache.list.next.load(Acquire) }.put(&mut v);
+            Rec::Count { drive, seq, seg: self.segs.next(), block: self.cache.list.next.load(Acquire) }.put(&mut v);
+            self.sign().put(&mut v);
             m.new_segs.iter().for_each(|&s| Rec::Seg(s, t.list.seg_size(s)).put(&mut v));
             nodes.iter().for_each(|&id| t.put_node(&mut v, id));
             m.blocks.iter().for_each(|&b| self.cache.put_place(b, &mut v));
@@ -1505,7 +1598,7 @@ impl Drive {
             r?;
             // An earlier try had arrived. It may have had less in it, so all of this goes out once more, under the next number.
             m.seq = seq;
-            self.journal.add(|v| Rec::Count { drive, seq, seg: m.seg, block: self.cache.list.next.load(Acquire) }.put(v));
+            self.journal.add(|v| Rec::Count { drive, seq, seg: self.segs.next(), block: self.cache.list.next.load(Acquire) }.put(v));
             return Ok(true);
         }
         t.list.changed(FILES, going.0.into_iter());
@@ -1514,7 +1607,7 @@ impl Drive {
         self.last_commit.store(self.cache.seconds(), Relaxed);
         self.journal.add(|v| {
             Rec::Sent.put(v);
-            Rec::Count { drive, seq, seg: m.seg, block: self.cache.list.next.load(Acquire) }.put(v);
+            Rec::Count { drive, seq, seg: self.segs.next(), block: self.cache.list.next.load(Acquire) }.put(v);
             late.iter().for_each(|&id| t.put_node(v, id));
         });
         Ok(true)
@@ -1609,7 +1702,8 @@ impl Drive {
         let raw = {
             let m = self.marks.lock().unwrap();
             let mut v = vec![];
-            Rec::Count { drive: m.drive, seq, seg: m.seg, block: list.next.load(Acquire) }.put(&mut v);
+            Rec::Count { drive: m.drive, seq, seg: self.segs.next(), block: list.next.load(Acquire) }.put(&mut v);
+            self.sign().put(&mut v);
             list.segs().iter().for_each(|&(s, n)| Rec::Seg(s, n).put(&mut v));
             all.extend(&new);
             all.iter().for_each(|&(kind, lo, name, n)| Rec::Part { kind, lo, name, n }.put(&mut v));
@@ -1673,7 +1767,8 @@ impl Drive {
     }
     fn survey(&self) -> Survey {
         let list = &self.cache.list;
-        let (next, segs_before) = (list.next.load(Acquire), self.marks.lock().unwrap().seg);
+        // What gets a number from here on is not in the way of this.
+        let (next, segs_before) = (list.blocks.next(), self.segs.next());
         let filling: HashSet<u32> = {
             let p = self.packs.lock().unwrap();
             p.open.iter().flatten().map(|o| o.b).chain(p.sealed.iter().map(|x| x.0)).collect()
@@ -1696,12 +1791,12 @@ impl Drive {
         };
         let mut live: HashMap<u32, u32> = HashMap::new();
         files(&mut |_, n| *live.entry(n.first).or_default() += n.size as u32);
-        let mut segs: HashMap<u32, (u64, u64, u32)> = list.segs().into_iter().filter(|s| s.0 < segs_before).map(|(s, n)| (s, (n as u64, 0, 0))).collect();
+        let mut segs: HashMap<u32, (u64, u64, u32)> = list.segs().into_iter().filter(|s| s.0 < segs_before || !self.segs.mine(s.0)).map(|(s, n)| (s, (n as u64, 0, 0))).collect();
         let mut idle = vec![];
         blocks(&mut |b, l, large| {
             let n = live.get(&b).copied().unwrap_or(0) as u64;
             if !large && n == 0 {
-                if b < next && !filling.contains(&b) && self.cache.at(b).dirty.load(Acquire) == CLEAN {
+                if (b < next || !list.blocks.mine(b)) && !filling.contains(&b) && self.cache.at(b).dirty.load(Acquire) == CLEAN {
                     idle.push(b);
                 }
             } else if l.clen > 0 && let Some(s) = segs.get_mut(&l.seg) {
@@ -1757,7 +1852,8 @@ struct Survey {
 }
 
 /// Reads the whole listing from the bucket. Returns which drive it is, and the last log, next object and next block number.
-async fn load(store: &Arc<Store>, list: &Arc<List>, touched: &mut (HashSet<u32>, HashSet<u32>)) -> io::Result<(u64, u32, u32, u32)> {
+async fn load(store: &Arc<Store>, list: &Arc<List>, touched: &mut (HashSet<u32>, HashSet<u32>)) -> io::Result<(u64, u32, u32, u32, bool)> {
+    let mut made = false;
     let raw = match store.get("index").await {
         Ok(x) => unseal(&x)?,
         Err(x) if x.kind() == ErrorKind::NotFound => {
@@ -1766,6 +1862,7 @@ async fn load(store: &Arc<Store>, list: &Arc<List>, touched: &mut (HashSet<u32>,
             let mut v = vec![];
             Rec::Count { drive: u64::from_le_bytes(seed), seq: 0, seg: 0, block: 0 }.put(&mut v);
             store.put("index", seal(&v)?, true).await?;
+            made = true;
             eprintln!("made a new, empty drive in this bucket");
             v
         }
@@ -1777,6 +1874,7 @@ async fn load(store: &Arc<Store>, list: &Arc<List>, touched: &mut (HashSet<u32>,
         match r {
             Rec::Node { id, .. } | Rec::Dead(id) if log => { touched.0.insert(id); }
             Rec::Run(_, r) => c.3 = c.3.max(r.b0 + r.count),
+            Rec::Seg(s, _) => c.2 = c.2.max(s + 1),
             Rec::Loc(b, _) => {
                 c.3 = c.3.max(b + 1);
                 if log { touched.1.insert(b); }
@@ -1805,7 +1903,7 @@ async fn load(store: &Arc<Store>, list: &Arc<List>, touched: &mut (HashSet<u32>,
             n += 1;
         }
     }
-    Ok(c)
+    Ok((c.0, c.1, c.2, c.3, made))
 }
 
 /// Whether a block belongs to a large file.
