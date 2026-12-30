@@ -21,16 +21,18 @@ Attic looks like a folder. The files live in your own Cloudflare R2 or AWS S3 st
 >
 > It isn't a backup: a file you delete here is gone from your storage too. Keep another copy of anything you can't lose.
 
-It runs on Linux and is in daily use on its maker's own PC. There is no ready-made download yet, so you build it yourself.
+It runs on Linux and is in daily use on its maker's own PC. The [latest release](https://github.com/ArunPrakashG/attic/releases/latest) has a ready-made program for 64-bit Intel and AMD PCs.
 
 ## Use it
 
-You need Rust, FUSE 3 and a bucket with an access key.
+You need a Linux with systemd, a bucket, and an access key for it. Download the [latest release](https://github.com/ArunPrakashG/attic/releases/latest), then:
 
 ```sh
-cargo build --release
+tar xf attic-*-x86_64-linux.tar.gz && cd attic-*-x86_64-linux/
 ./install.sh <bucket url> <folder> <cache MB> [key file]
 ```
+
+To build it yourself, install Rust and run `cargo build --release` in a copy of this repository, then the same `./install.sh`.
 
 The key file has the key id on line 1 and the secret on line 2, and mode 600. After that the drive starts with your PC.
 
@@ -91,7 +93,7 @@ The last column depends on your network speed. Lookups in a large database are s
 - **Previews in Folio download the photos on the screen.** Folio reads the whole photo for each one, then keeps the preview.
 - **No extended attributes**, which some programs use for tags.
 
-Next come one drive on two computers, encryption before upload, and the Mac version. The first release comes once encryption is in.
+Next come one drive on two computers, encryption before upload, and the Mac version. Attic stays experimental until encryption is in.
 
 ## How it works
 

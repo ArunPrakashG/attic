@@ -4,11 +4,14 @@
 set -e
 [ $# -ge 3 ] || { sed -n 2,3p "$0"; exit 1; }
 HERE=$(cd "$(dirname "$0")" && pwd); URL=$1; M=$2; MB=$3; KEY=${4:-$HOME/.config/attic/r2.key}; CACHE=$HOME/.cache/attic
+# A downloaded release has the program beside this script, a checkout has it where cargo puts it.
+BIN=${ATTIC_BIN:-$HERE/attic}; [ -f "$BIN" ] || BIN=$HERE/target/release/attic
+[ -f "$BIN" ] || { echo "Build it first: cargo build --release"; exit 1; }
 [ "$(stat -c %a "$KEY")" = 600 ] || { echo "$KEY must exist and be readable only by you (mode 600)"; exit 1; }
 mkdir -p "$CACHE"
 # While the drive is off, nothing can write to the empty folder, or files would land on this PC unnoticed.
 mountpoint -q "$M" || { mkdir -p "$M"; [ -z "$(ls -A "$M")" ] || { echo "$M must be empty"; exit 1; }; sudo chattr +i "$M" || true; }
-sudo install -m 755 "${ATTIC_BIN:-$HERE/target/release/attic}" /usr/local/bin/attic
+sudo install -m 755 "$BIN" /usr/local/bin/attic
 sudo tee /etc/systemd/system/attic.service > /dev/null <<E
 [Unit]
 Description=Attic cloud drive on $M
