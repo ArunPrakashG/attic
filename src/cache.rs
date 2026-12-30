@@ -178,8 +178,17 @@ pub struct Cache {
     /// When the last one began, in milliseconds since the start.
     missed: AtomicU32,
     pub budget: u32,
-    /// The budget, or less while the disk is nearly full.
+    /// How many blocks may be here. More than the budget when they take less on the disk than their size, because
+    /// the file system compresses them; less than the budget while the disk is nearly full.
     pub limit: AtomicU32,
+    /// What may be used on the disk, in MB: the budget, or less while the disk is nearly full.
+    pub allowed: AtomicU32,
+    /// MB on the disk when that was last measured, and how many blocks there were.
+    weight: Mutex<Option<(u32, u32)>>,
+    /// Whether the file for small files was told to stay compressed.
+    squeezed: AtomicBool,
+    /// When to measure next, and until when.
+    weigh: Mutex<(Instant, Instant)>,
     /// The disk is so full that writers have to wait until something was dropped.
     low: AtomicBool,
     /// The last try to send something failed.
@@ -277,7 +286,7 @@ impl Cache {
         Ok(Cache {
             store, journal, list, dir: dir.into(), small, large: Default::default(), t: Table::new(MAX_BLOCKS)?, met: Table::new(MAX_BLOCKS / GROUP as usize / 64)?, land: std::array::from_fn(|_| Mutex::new(())), order: vec![],
             clock: 1.into(), share: ((budget / BLOCK / 2) as u32).into(), third: std::env::var("ATTIC_APART").ok().and_then(|s| s.parse().ok()).unwrap_or(APART).max(3) / 3, began: Instant::now(), waiters: Default::default(), predict: Default::default(), guard: RwLock::new(()), pinned: Default::default(), shown: Default::default(), mount: OnceLock::new(),
-            prefetch_slots: Arc::new(Semaphore::new(8)), small_slots: Arc::new(Semaphore::new(48)), rt, count: 0.into(), loose: 0.into(), blind: 0.into(), readers: 0.into(), lone: 0.into(), missed: 0.into(), budget: (budget / BLOCK).max(16) as u32, limit: ((budget / BLOCK).max(16) as u32).into(), low: false.into(), stuck: false.into(),
+            prefetch_slots: Arc::new(Semaphore::new(8)), small_slots: Arc::new(Semaphore::new(48)), rt, count: 0.into(), loose: 0.into(), blind: 0.into(), readers: 0.into(), lone: 0.into(), missed: 0.into(), budget: (budget / BLOCK).max(16) as u32, limit: ((budget / BLOCK).max(16) as u32).into(), allowed: ((budget / BLOCK).max(16) as u32).into(), weight: Default::default(), squeezed: false.into(), weigh: Mutex::new((Instant::now(), Instant::now())), low: false.into(), stuck: false.into(),
             evicting: false.into(), learn, unsent: 0.into(), waiting: Default::default(), resting: 0.into(), arrived: Default::default(), arrivals: 0.into(), written: Default::default(), doomed: Default::default(),
             stalls: 0.into(), fetched: 0.into(), pieces: 0.into(),
         })
@@ -308,6 +317,43 @@ impl Cache {
     /// What is here, in blocks.
     pub fn held(&self) -> u32 {
         self.count.load(Relaxed) + self.loose.load(Relaxed) / PIECES
+    }
+    /// About how many MB the content takes on the disk. What came since the last look counts in full.
+    pub fn on_disk(&self) -> u32 {
+        let held = self.held();
+        let mut w = self.weight.lock().unwrap();
+        let (mb, then) = w.get_or_insert((held, held));
+        if held < *then {
+            (*mb, *then) = ((*mb as u64 * held as u64).div_ceil(*then as u64) as u32, held);
+        }
+        *mb + (held - *then)
+    }
+    /// Measures it now and then. changed: something was written since the last call.
+    pub fn measure(&self, changed: bool) {
+        let now = Instant::now();
+        {
+            let mut w = self.weigh.lock().unwrap();
+            if changed || self.weight.lock().unwrap().is_none_or(|x| x.1 != self.held()) {
+                w.1 = now + Duration::from_secs(45); // by then the kernel has written everything out
+            }
+            if now < w.0 || now > w.1 {
+                return;
+            }
+        }
+        let held = self.held();
+        match crate::weight::of(&self.dir.join("f"), &self.small) {
+            Ok(n) => {
+                let mb = (n.div_ceil(BLOCK) as u32).min(held);
+                *self.weight.lock().unwrap() = Some((mb, held));
+                // The disk compresses. All small files share one file there, which must not lose that by a few of them.
+                if mb < held / 10 * 9 && !self.squeezed.swap(true, Relaxed) {
+                    crate::weight::keep_compressing(&self.small);
+                }
+            }
+            Err(x) => eprintln!("cannot measure the cache: {x}"),
+        }
+        self.weigh.lock().unwrap().0 = Instant::now() + now.elapsed() * 100; // a large cache takes a while
+        self.leave_room();
     }
     /// Makes a block count as just used.
     pub fn used(&self, b: u32) -> bool {
@@ -437,6 +483,10 @@ impl Cache {
                 }
             }
         }
+        // It fitted when the drive was last used. Soon measure() knows better.
+        let held = self.held();
+        *self.weight.lock().unwrap() = Some((held.min(self.budget), held));
+        self.leave_room();
         // What was used last, and how often, oldest first.
         let uses = fs::read(self.dir.join("uses")).unwrap_or_default();
         for (i, c) in uses.chunks_exact(8).enumerate() {
@@ -1383,8 +1433,10 @@ impl Cache {
             }
             return;
         }
-        let new = (self.held() as u64 + free).saturating_sub(spare).clamp(16, self.budget as u64) as u32;
-        self.limit.store(new, Relaxed);
+        let (held, used) = (self.held() as u64, self.on_disk() as u64);
+        let may = (used + free).saturating_sub(spare).clamp(16, self.budget as u64);
+        self.allowed.store(may as u32, Relaxed);
+        self.limit.store(if used <= may { held + may - used } else { held * may / used }.min(4 * may) as u32, Relaxed);
         self.low.store(free < spare / 2, Relaxed);
     }
     /// Drops blocks when there are too many: first what was used in one go only, then what someone came back to,

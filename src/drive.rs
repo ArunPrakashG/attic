@@ -1159,10 +1159,12 @@ impl Drive {
         for n in 1u32.. {
             std::thread::sleep(Duration::from_secs(5));
             let mut r = if n % 6 == 0 { self.cache.note_arrivals() } else { Ok(()) };
-            if !self.cache.idle() {
+            let changed = !self.cache.idle();
+            if changed {
                 self.log_changed(None);
                 r = r.and(self.cache.sync(true));
             }
+            self.cache.measure(changed);
             if n % 60 == 0 {
                 r = r.and(self.cache.save_order());
             }
@@ -1179,7 +1181,9 @@ impl Drive {
         let mb = c.unsent.load(Relaxed);
         let resting = match c.resting.load(Relaxed).min(mb) { 0 => String::new(), n => format!("build results that wait up to {} minutes: {n} MB\n", LATER / 60) };
         let files = { let m = self.marks.lock().unwrap(); m.nodes.len() + m.going.0.len() };
-        format!("{line}\nchanges not sent: {mb} MB, {files} items\nkept on this PC: {} of {} MB\n{resting}", c.held(), c.limit.load(Relaxed))
+        let (held, used) = (c.held(), c.on_disk());
+        let small = if used < held { format!(", {held} MB before the disk compresses it") } else { String::new() };
+        format!("{line}\nchanges not sent: {mb} MB, {files} items\nkept on this PC: {used} of {} MB{small}\n{resting}", c.allowed.load(Relaxed))
     }
     pub fn all_sent(&self) -> bool {
         let m = self.marks.lock().unwrap();

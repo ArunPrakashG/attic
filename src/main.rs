@@ -6,6 +6,7 @@ mod lock;
 mod pack;
 mod store;
 mod tree;
+mod weight;
 
 use lock::Mutex;
 use drive::Drive;
