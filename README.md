@@ -15,6 +15,7 @@ Attic looks like a folder. The files live in your own Cloudflare R2 or AWS S3 st
 - **What you used stays close.** Recent files are kept on your SSD, up to a size you choose.
 - **An ordinary folder.** Git, compilers and SQLite work in it, and so do hard links.
 - **Works offline** with what is on your PC. Changes are sent when you're back.
+- **One drive on several computers.** Changes from each one show on the others. If two change the same file, both versions stay. New, and not in release 0.1.0.
 
 > [!WARNING]
 > Attic is experimental. Expect bugs, and changes in how it stores files.
@@ -87,13 +88,24 @@ The last column depends on your network speed. Lookups in a large database are s
 
 - **Experimental.** It has run on one PC so far.
 - **When a save is safe.** A file is on your SSD within about half a second of being closed, and at once when the program asks for it (`fsync`). It reaches your storage a few seconds later.
-- **One computer at a time.** Two computers must not use the same drive yet.
+- **Several computers need a version newer than 0.1.0 on all of them.** With 0.1.0, only one computer may use a drive. Once a newer version has written to a drive, 0.1.0 can't open it any more.
 - **No encryption of its own yet.** R2 and S3 encrypt what they keep, but they hold the key.
 - **Only Attic can read its storage.** Files are packed and compressed in the bucket.
 - **Previews in Folio download the photos on the screen.** Folio reads the whole photo for each one, then keeps the preview.
 - **No extended attributes**, which some programs use for tags.
 
-Next come one drive on two computers, encryption before upload, and a Mac version that is ready for real files. Attic stays experimental until encryption is in.
+Next come encryption before upload and a Mac version that is ready for real files. Attic stays experimental until encryption is in.
+
+## One drive on several computers
+
+Install Attic on each of them with the same bucket. Each has its own cache and can work offline.
+
+- A change shows on the others DELAY.
+- When two computers changed the same file before they heard of each other, the file keeps the version that was sent first. The other one stays beside it, as `report (from laptop, 2026-12-31).txt`.
+- A file that one computer deleted and another one changed stays.
+- There are no locks between computers. Don't keep a database or a virtual machine open on two of them at the same time.
+- A program that has a file open can go on seeing its old content until it opens the file again.
+- Deleted content leaves the bucket once every computer has heard of it. One that is away for more than a month no longer counts, and reads the list anew when it is back. If it still has changes that it never sent, it doesn't start, so that they aren't lost, and there is no tool yet to rescue them.
 
 ## macOS
 

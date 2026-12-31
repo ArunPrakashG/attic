@@ -23,7 +23,7 @@ class Computer:
         open(f"{W}/mode{self.n + 1}", "w").write(m)
 
     def up(self):
-        env = ["ATTIC_SMALL=1", f"ATTIC_NAME={self.name}"]
+        env = [f"ATTIC_NAME={self.name}"] + ["ATTIC_SMALL=1"] * ("NORMAL" not in os.environ)
         log = open(f"{W}/{self.name}.log", "ab")
         self.p = subprocess.Popen(["sudo", *env, BIN, "mount", f"http://127.0.0.1:913{self.n + 1}/bucket", self.root, self.cache, "64"], stdout=log, stderr=log)
         for _ in range(300):
