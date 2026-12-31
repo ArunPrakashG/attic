@@ -14,6 +14,7 @@ Run them with a `lockcheck` build too (`ATTIC_BIN=<path>`), after every change t
 - `bench/seen.sh [tries]`: how long until a change shows on the other computer, and how many requests two computers send while nobody does anything.
 - `bench/clean.sh`: deleted content leaves the bucket, with kills at random moments.
 - `bench/close.sh [ms]`: files closed shortly before a crash, on a disk where every write takes that long. `bench/slowcut.sh [ms]`: power cuts in the middle of a sync on such a disk.
+- `bench/regrow.sh`: a file that is cut short and grows again just before a crash.
 - `bench/readers.sh`: files that grow while others read them.
 - `bench/heads.sh`: someone who reads only the start of each file in a folder, among them files stored in one piece.
 - `bench/mac.sh <bucket url>`: everyday use on macOS, with a new start and an empty cache.

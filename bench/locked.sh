@@ -2,6 +2,7 @@
 # An encrypted drive: nothing readable in the bucket, no start without the right key, and never wrong content when
 # somebody changes what is stored. Uses a local S3 server, whose files it can look into and change.
 HERE=$(cd "$(dirname "$0")/.." && pwd); BIN=${ATTIC_BIN:-$HERE/target/release/attic}
+unset LOCKED # it brings keys of its own
 . "$(dirname "$0")/place.sh"
 W=$B/locked; U=http://127.0.0.1:9149/bucket; M=$W/mnt; S=$W/s3/bucket
 quit() { sudo umount -l $M 2>/dev/null; pkill -f "^rclone serve s3 --addr 127.0.0.1:9149 .*$W/s3"; exit $1; }

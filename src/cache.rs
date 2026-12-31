@@ -297,6 +297,13 @@ impl Cache {
         let p = self.list.place(b);
         put_place(b, p.loc, p.cuts, v);
     }
+    /// For the journal, after a note of where a block is stored. A start takes that note as "nothing here waits to be
+    /// sent", so a block that was changed again by now has to be noted once more.
+    pub fn put_dirty(&self, b: u32, v: &mut Vec<u8>) {
+        if self.t[b].dirty.load(Acquire) != CLEAN {
+            Rec::Dirty(b).put(v);
+        }
+    }
     /// Before anything is noted about a block, so that met() finds it.
     fn meet(&self, b: u32) {
         let (w, bit) = (&self.met[b / GROUP / 64], 1 << (b / GROUP % 64));

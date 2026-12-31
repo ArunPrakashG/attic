@@ -952,6 +952,7 @@ impl Drive {
         self.journal.add(|v| blocks.iter().for_each(|&b| {
             Rec::Gone(b).put(v);
             Rec::Loc(b, Loc::default()).put(v);
+            self.cache.put_dirty(b, v);
         }));
     }
     /// Gives a file one more name.
@@ -1605,7 +1606,10 @@ impl Drive {
         m.blocks.extend(done.iter().map(|x| x.0));
         self.journal.add(|v| {
             Rec::Seg(seg, size, upload).put(v);
-            done.iter().for_each(|&(b, l, c)| put_place(b, l, c, v));
+            for &(b, l, c) in &done {
+                put_place(b, l, c, v);
+                self.cache.put_dirty(b, v);
+            }
         });
         Ok(())
     }
@@ -1733,7 +1737,10 @@ impl Drive {
             Rec::Sent.put(v);
             Rec::Count { drive, seq, seg: self.segs.next(), block: self.cache.list.next.load(Acquire) }.put(v);
             late.0.iter().for_each(|(&id, &what)| t.put_change(v, id, what));
-            late.1.iter().for_each(|&b| self.cache.put_place(b, v));
+            for &b in &late.1 {
+                self.cache.put_place(b, v);
+                self.cache.put_dirty(b, v);
+            }
         });
         Ok(true)
     }

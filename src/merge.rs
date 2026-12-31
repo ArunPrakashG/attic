@@ -599,6 +599,7 @@ impl Drive {
             w.put.iter().for_each(|&b| self.cache.put_place(b, &mut v));
             here.iter().for_each(|&b| Rec::Here(b).put(&mut v));
             w.dirty.iter().for_each(|&b| Rec::Dirty(b).put(&mut v));
+            w.put.iter().for_each(|&b| self.cache.put_dirty(b, &mut v));
             Rec::Count { drive: m.drive, seq, seg: self.segs.next(), block: list.next.load(Acquire) }.put(&mut v);
         }
         list.changed(FILES, ids.iter().chain(&back).copied());
