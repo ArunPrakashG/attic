@@ -203,6 +203,36 @@ for by in cs[::-1]:
     time.sleep(0.2)
     if f"late-{by.name}" not in os.listdir(cs[0].root):
         fail(f"a file that {by.name} made while a folder was open is not listed")
+# Files that are deleted while a program has them open, here or by the other one, can be read and written until they are closed.
+# The other one made them, because each cleans up only behind itself.
+kept = {}
+for who in cs:
+    for by in cs:
+        for size in (5000, 3_300_000):
+            n, data = f"kept-{who.n}{by.n}-{size}", rnd.randbytes(size)
+            open(f"{cs[1 - who.n].root}/{n}", "wb").write(data)
+            kept[n] = who, by, data
+same(cs, "with files to keep open")
+fds = {n: os.open(f"{who.root}/{n}", os.O_RDWR) for n, (who, _, _) in kept.items()}
+[os.unlink(f"{by.root}/{n}") for n, (_, by, _) in kept.items()]
+for k in range(12):
+    # Something to do, so that both clean up behind the deleted files.
+    [open(f"{c.root}/busy-{c.n}", "wb").write(rnd.randbytes(700_000)) for c in cs]
+    [c.sync() for c in cs]
+    time.sleep(1)
+for n, (who, by, data) in kept.items():
+    os.posix_fadvise(fds[n], 0, 0, os.POSIX_FADV_DONTNEED)
+    try:
+        if os.pread(fds[n], len(data), 0) != data:
+            fail(f"{n} was deleted by {by.name} while {who.name} had it open, and reads wrong")
+        os.pwrite(fds[n], b"more", 100)
+        os.fsync(fds[n])
+        if os.pread(fds[n], 4, 100) != b"more":
+            fail(f"{n} was deleted by {by.name} while {who.name} had it open, and cannot be changed")
+    except OSError as x:
+        fail(f"{n} was deleted by {by.name} while {who.name} had it open: {x}")
+    os.close(fds[n])
+same(cs, "after deleted files were closed")
 # A folder that is deleted here with a program still in it, and comes back because the other one put a file there.
 os.mkdir(f"{cs[0].root}/back")
 same(cs, "with a new folder")

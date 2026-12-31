@@ -406,8 +406,14 @@ impl Drive {
             })?;
         }
         let open: HashSet<u32> = self.opens.lock().unwrap().keys().copied().collect();
+        // What was deleted anywhere is still needed here as long as a program has it open. Others know nothing of that.
+        let held: HashSet<u32> = open.iter().filter(|id| !back.contains(id)).filter_map(|&id| {
+            let n = t.get(id).filter(|n| n.parent == NONE || theirs.get(&id).is_some_and(|c| matches!(c.node, Some(None))))?;
+            Some(Old { n, name: vec![], runs: if n.is_large() { list.runs(n.first).to_vec() } else { vec![] } }.blocks())
+        }).flatten().collect();
         let mut left = HashSet::new();
         Rec::each(&v, |r| match r {
+            Rec::Loc(b, l) if l.clen == 0 && held.contains(&b) => {}
             // A program here has it open, and keeps it until it is done.
             Rec::Dead(id) if open.contains(&id) && w.old.contains_key(&id) && matches!(theirs[&id].node, Some(None)) => {
                 t.detach(id);
@@ -782,8 +788,13 @@ impl Drive {
 
     /// Tells the others up to where this computer knows everything, with nothing left to send that builds on something older.
     /// Until all of them are past the point where something was deleted, it stays in the bucket.
+    /// A deleted file that a program still has open counts as something older, too.
     pub async fn note(&self, stop: bool) -> io::Result<()> {
-        let seq = {
+        let holds = {
+            let t = self.tree.read().unwrap();
+            self.opens.lock().unwrap().keys().any(|&id| t.get(id).is_some_and(|n| n.parent == NONE))
+        };
+        let seq = if holds { None } else {
             let m = self.marks.lock().unwrap();
             (m.nodes.is_empty() && m.blocks.is_empty() && m.going.0.is_empty() && m.going.1.is_empty() && self.cache.unsent.load(Relaxed) == 0).then_some(m.seq)
         };
