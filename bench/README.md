@@ -8,6 +8,7 @@ Run them with a `lockcheck` build too (`ATTIC_BIN=<path>`), after every change t
 
 - `bench/check.sh`: thousands of random file operations compared with a plain folder, through restarts, kills and an empty cache. `SMALL=1` makes every limit tiny, so that cleaning up and reloading happen all the time. `R2=<bucket url>` uses a real bucket.
 - `bench/both.sh [rounds] [steps] [seed]`: one drive on two computers. Both change the same files, often without hearing of each other, get killed and lose replies, and must end up the same with nothing lost. The limits are tiny, so that cleaning up happens all the time; `NORMAL=1` takes those of everyday use. It keeps every log object, and `bench/logs.py` shows what is in them.
+- `bench/folders.sh`: twelve programs open, half read and close folders for a minute while files in them come and go.
 - `bench/seen.sh [tries]`: how long until a change shows on the other computer, and how many requests two computers send while nobody does anything.
 - `bench/clean.sh`: deleted content leaves the bucket, with kills at random moments.
 - `bench/close.sh [ms]`: files closed shortly before a crash, on a disk where every write takes that long. `bench/slowcut.sh [ms]`: power cuts in the middle of a sync on such a disk.

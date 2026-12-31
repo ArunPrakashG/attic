@@ -109,7 +109,7 @@ Install Attic on each of them with the same bucket. Each has its own cache and c
 
 ## macOS
 
-An experiment so far, not for real files. `install.sh` is for Linux only.
+An experiment so far, not for real files. `install.sh` is for Linux only. One drive on several computers has not been tried with a Mac yet.
 
     cargo build --release --features nfs
     attic mount <bucket url> <mount point> <cache folder> <cache MB>
