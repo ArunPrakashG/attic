@@ -509,6 +509,16 @@ impl Drive {
             }
         }
 
+        // Whoever packs a block anew must know of every file in it, also of those that just came back.
+        if packs.sealed.iter().any(|p| !p.1.is_empty()) {
+            let at: HashMap<u32, usize> = packs.sealed.iter().enumerate().filter(|(_, p)| !p.1.is_empty()).map(|(i, p)| (p.0, i)).collect();
+            for &id in ids.iter().chain(&back).chain(w.redo.keys()) {
+                if let Some(&i) = t.get(id).filter(|n| n.is_packed()).and_then(|n| at.get(&n.first)) {
+                    packs.sealed[i].1.push(id);
+                }
+            }
+        }
+
         // The content that is here. What was sent from here counts, unless they wrote that file, or it was deleted here and
         // comes back as they have it: elsewhere the block was only stored anew. A packed block that was emptied here stays
         // as they have it, because one of its files can have come back.
