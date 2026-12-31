@@ -13,7 +13,7 @@ Other programs were using the PC. From the third round on, the test also counted
 
 Tried and not taken, one run each: compressing at level 1 instead of 6 (63 s), and sending next to nothing before the build is done (59 s). Compressing is about 80% of the 50 s of processor time that Attic needs for such a build, but this PC had cores to spare. With compression at a low priority it took 91 s, while other programs did about three times as much as in the run of 62 s, so that says nothing.
 
-Not measured: a build folder larger than the cache.
+One more run, under a profiler, took 86 s and is not in the table. Not measured: a build folder larger than the cache.
 
 # Building all day, 30 December 2026
 
