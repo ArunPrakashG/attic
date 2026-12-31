@@ -9,7 +9,19 @@ W=$B/rebuild; M=$W/mnt; U=http://10.231.77.2:9000/bucket/rebuild
 sent() { echo $(($(cat /sys/class/net/attic0/statistics/tx_bytes) >> 20)); }
 end() { sudo umount -l $M 2>/dev/null; sleep 1; sh "$HERE/bench/net.sh" down; exit $1; }
 fail() { echo "FAILED: $*"; tail -5 $W/log $W/out; end 1; }
-job() { local a=$(date +%s.%N) s=$(sent); (cd $D/src && CARGO_TARGET_DIR=$D/target cargo "${ARGS[@]}" --quiet --locked -j 4) > $W/out 2>&1 || fail "$1"; printf '%-22s %7.1f s' "$1" $(python3 -c "print($(date +%s.%N) - $a)"); sleep $2; [ $D = $M ] && printf ' %6d MB sent' $(($(sent) - s)); echo; }
+# Behind each time: the seconds of work that other programs, Attic among them, gave the processor meanwhile.
+timed() { python3 - "$@" <<'P'
+import resource, subprocess, sys, time
+busy = lambda: sum(int(x) for i, x in enumerate(open("/proc/stat").readline().split()[1:9]) if i not in (3, 4)) / 100
+name, out, *cmd = sys.argv[1:]
+c, t = busy(), time.time()
+r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=open(out, "wb"), stderr=subprocess.STDOUT).returncode
+t, u = time.time() - t, resource.getrusage(resource.RUSAGE_CHILDREN)
+print(f"{name:<22} {t:7.1f} s, others {max(0, busy() - c - u.ru_utime - u.ru_stime):5.0f} s", end="", flush=True)
+sys.exit(r != 0)
+P
+}
+job() { local s=$(sent); cd $D/src; CARGO_TARGET_DIR=$D/target timed "$1" $W/out cargo "${ARGS[@]}" --quiet --locked -j 4 || { cd /; fail "$1"; }; cd /; sleep $2; [ $D = $M ] && printf ' %6d MB sent' $(($(sent) - s)); echo; }
 sudo umount -l $M 2>/dev/null; sh "$HERE/bench/net.sh" down 2>/dev/null; sudo rm -rf --one-file-system $W $B/origin/bucket/rebuild; mkdir -p $W/{mnt,disk} $B/origin/bucket/rebuild
 sh "$HERE/bench/net.sh" up 40 || exit 1
 tmux new-session -d -s attic-rebuild "sudo $BIN mount $U $M $W/cache ${CACHE_MB:-5120} 2>&1 | tee $W/log"; for i in $(seq 100); do mountpoint -q $M && break; sleep .1; done; mountpoint -q $M || fail "did not mount"
