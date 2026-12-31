@@ -1,4 +1,5 @@
 mod cache;
+mod crypt;
 mod drive;
 mod journal;
 mod list;
@@ -647,6 +648,11 @@ fn main() -> io::Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(3).enable_all().build()?;
     match args.iter().map(|s| s.as_str()).collect::<Vec<_>>()[..] {
         ["pack", src, url] => rt.block_on(pack::pack(Path::new(src), Arc::new(store::Store::new(url)?))),
+        ["new-key", path] => {
+            crypt::Secret::make(Path::new(path))?;
+            println!("Made {path}, the key for a new drive. Start the drive with ATTIC_SECRET_FILE={path} and it is encrypted from the first file on.\nCopy this file to a safe place outside this PC now. Without it nobody can read the drive again, and that includes you.");
+            Ok(())
+        }
         ["status", cache] => ask(cache, "status"),
         ["sync", cache] => ask(cache, "sync"),
         #[cfg(target_os = "macos")]
@@ -814,7 +820,7 @@ fn main() -> io::Result<()> {
             std::process::exit(0)
         }
         _ => {
-            eprintln!("attic pack <folder> <bucket url>\nattic mount <bucket url> <mount point> <cache folder> <cache MB> [list=<MB of memory for the list of files>] [nolearn]\nattic status <cache folder>\nattic sync <cache folder>");
+            eprintln!("attic pack <folder> <bucket url>\nattic mount <bucket url> <mount point> <cache folder> <cache MB> [list=<MB of memory for the list of files>] [nolearn]\nattic new-key <file> (makes the key for a new, encrypted drive)\nattic status <cache folder>\nattic sync <cache folder>");
             #[cfg(target_os = "macos")]
             eprintln!("attic unmount <cache folder>\nAfter the cache size of attic mount: o=<option>[,<option>...] for mount options of macOS. o=nowatcher keeps the mount when this program dies.");
             std::process::exit(2)

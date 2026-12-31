@@ -112,6 +112,7 @@ const INDEX: u32 = 3;
 const NEXT_ID: u32 = 4;
 const NEXT_BLOCK: u32 = 5;
 const NEXT_SEG: u32 = 6;
+const KEY: u32 = 7;
 
 impl Db {
     fn run(&self, sql: &str, p: impl rusqlite::Params) -> usize {
@@ -150,6 +151,7 @@ impl List {
             CREATE INDEX IF NOT EXISTS files ON runs(first, k0);
             CREATE TABLE IF NOT EXISTS blocks(b INTEGER PRIMARY KEY, seg INTEGER, off INTEGER, clen INTEGER, rlen INTEGER, cuts BLOB);
             CREATE TABLE IF NOT EXISTS segs(s INTEGER PRIMARY KEY, size INTEGER);
+            CREATE TABLE IF NOT EXISTS ids(s INTEGER PRIMARY KEY, id INTEGER); -- of uploads, on an encrypted drive
             CREATE TABLE IF NOT EXISTS parts(kind INTEGER, lo INTEGER, name INTEGER, n INTEGER, changed INTEGER, PRIMARY KEY(kind, lo)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS meta(k INTEGER PRIMARY KEY, v INTEGER);
             INSERT OR IGNORE INTO parts VALUES(0, 0, 0, 0, 1), (1, 0, 0, 0, 1);
@@ -173,6 +175,13 @@ impl List {
     /// The number of the last log object that the listing in the bucket includes.
     pub fn index_seq(&self) -> u32 {
         self.db().meta(INDEX) as u32
+    }
+    /// Tells which key the drive has; 0 when it has none.
+    pub fn key(&self) -> i64 {
+        self.db().meta(KEY)
+    }
+    pub fn set_key(&self, k: i64) {
+        self.db().set_meta(KEY, k);
     }
     pub fn set_index_seq(&self, n: u32) {
         self.db().set_meta(INDEX, n as i64);
@@ -496,17 +505,25 @@ impl List {
                 db.run("UPDATE blocks SET cuts=? WHERE b=?", params![c, b]);
                 self.stale(b, 1);
             }
-            Rec::Seg(s, 0) => drop(db.run("DELETE FROM segs WHERE s=?", [s])),
-            Rec::Seg(s, n) => drop(db.run("INSERT OR REPLACE INTO segs VALUES(?, ?)", [s, n])),
+            Rec::Seg(s, n, id) => {
+                if n == 0 { db.run("DELETE FROM segs WHERE s=?", [s]) } else { db.run("INSERT OR REPLACE INTO segs VALUES(?, ?)", [s, n]) };
+                if n == 0 || id == 0 { db.run("DELETE FROM ids WHERE s=?", [s]) } else { db.run("INSERT OR REPLACE INTO ids VALUES(?, ?)", params![s, id as i64]) };
+            }
             Rec::Part { kind, lo, name, n } => drop(db.run("INSERT OR REPLACE INTO parts VALUES(?, ?, ?, ?, 0)", params![kind, lo, name as i64, n])),
             _ => {}
         }
     }
-    pub fn seg_size(&self, s: u32) -> u32 {
-        self.db().one("SELECT size FROM segs WHERE s=?", [s], |r| r.get(0)).unwrap_or(0)
+    pub fn seg(&self, s: u32) -> Rec<'static> {
+        let size = self.db().one("SELECT size FROM segs WHERE s=?", [s], |r| r.get(0)).unwrap_or(0);
+        Rec::Seg(s, size, self.upload(s))
     }
-    pub fn segs(&self) -> Vec<(u32, u32)> {
-        self.db().all("SELECT s, size FROM segs ORDER BY s", [], |r| Ok((r.get(0)?, r.get(1)?)))
+    /// The random number of the upload that this object came from; 0 when the drive is not encrypted.
+    pub fn upload(&self, s: u32) -> u64 {
+        self.db().one("SELECT id FROM ids WHERE s=?", [s], |r| r.get::<_, i64>(0)).unwrap_or(0) as u64
+    }
+    /// All objects: number, size, upload.
+    pub fn segs(&self) -> Vec<(u32, u32, u64)> {
+        self.db().all("SELECT segs.s, size, coalesce(id, 0) FROM segs LEFT JOIN ids ON ids.s=segs.s ORDER BY segs.s", [], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64)))
     }
 
     /// After the last record: puts right what a half finished change left behind. touched: files that the

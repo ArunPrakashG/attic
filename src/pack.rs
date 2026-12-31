@@ -29,18 +29,24 @@ struct Writer {
     seg: u32,
     buf: Vec<u8>,
     blocks: Vec<(Loc, Cuts)>,
-    segs: Vec<(u32, u32)>,
+    segs: Vec<(u32, u32, u64)>,
+    upload: u64,
     up: JoinSet<io::Result<()>>,
 }
 
 impl Writer {
     async fn block(&mut self, raw: &[u8]) -> io::Result<u32> {
         let (body, cuts) = squeeze(raw);
-        if self.buf.len() + body.len() > SEGMENT {
+        let mut l = Loc { seg: 0, off: 0, clen: body.len() as u32, rlen: raw.len() as u32 };
+        if self.buf.len() + self.store.size(l) as usize > SEGMENT {
             self.flush().await?;
         }
-        self.blocks.push((Loc { seg: self.seg, off: self.buf.len() as u32, clen: body.len() as u32, rlen: raw.len() as u32 }, cuts));
-        self.buf.extend_from_slice(&body);
+        if self.buf.is_empty() {
+            self.upload = self.store.upload()?;
+        }
+        (l.seg, l.off) = (self.seg, self.buf.len() as u32);
+        self.blocks.push((l, cuts));
+        self.buf.extend_from_slice(&self.store.lock(l, self.upload, &cuts, &body)?);
         Ok(self.blocks.len() as u32 - 1)
     }
     async fn flush(&mut self) -> io::Result<()> {
@@ -51,7 +57,7 @@ impl Writer {
             self.up.join_next().await.unwrap().map_err(Error::other)??;
         }
         let (s, key, body) = (self.store.clone(), format!("seg/{:08}", self.seg), std::mem::take(&mut self.buf));
-        self.segs.push((self.seg, body.len() as u32));
+        self.segs.push((self.seg, body.len() as u32, self.upload));
         self.up.spawn(async move { s.put(&key, body, false).await });
         self.seg += 1;
         Ok(())
@@ -100,7 +106,7 @@ pub async fn pack(src: &Path, store: Arc<Store>) -> io::Result<()> {
         if x.n.is_dir() { stack.extend(x.kids.iter().rev()) } else { order.push(i) }
     }
     let (large, small): (Vec<u32>, Vec<u32>) = order.into_iter().filter(|&i| t[i as usize].n.size > 0).partition(|&i| t[i as usize].n.size > SMALL_MAX);
-    let mut w = Writer { store: store.clone(), seg: 0, buf: Vec::with_capacity(SEGMENT), blocks: vec![], segs: vec![], up: JoinSet::new() };
+    let mut w = Writer { store: store.clone(), seg: 0, buf: Vec::with_capacity(SEGMENT), blocks: vec![], segs: vec![], upload: 0, up: JoinSet::new() };
     let mut cur: Vec<u8> = Vec::with_capacity(BLOCK as usize);
     let mut members: Vec<u32> = vec![];
     for i in small {
@@ -147,25 +153,26 @@ pub async fn pack(src: &Path, store: Arc<Store>) -> io::Result<()> {
     let mut v = vec![];
     Rec::Count { drive: u64::from_le_bytes(seed), seq: 0, seg: w.seg, block: w.blocks.len() as u32 }.put(&mut v);
     let (mut name, mut listing) = (now() as u64, 0);
-    let mut parts: Vec<(u32, usize, usize, Vec<u8>)> = vec![];
+    let mut parts: Vec<(u32, usize, usize, u64, Vec<u8>)> = vec![];
     for (i, x) in t.chunks(PART).enumerate() {
         let mut raw = vec![];
         x.iter().enumerate().for_each(|(k, x)| put_row(&mut raw, (i * PART + k) as u32, &x.n, &x.name, &x.run));
-        parts.push((FILES, i * PART, x.len(), seal(&raw)?));
+        name += 1;
+        parts.push((FILES, i * PART, x.len(), name, store.wrap(&part_name(name), &raw)?));
     }
     for (i, x) in w.blocks.chunks(PART).enumerate() {
         let mut raw = vec![];
         x.iter().enumerate().for_each(|(k, (l, c))| put_place((i * PART + k) as u32, *l, *c, &mut raw));
-        parts.push((PLACES, i * PART, x.len(), seal(&raw)?));
-    }
-    for (kind, lo, n, body) in parts {
         name += 1;
+        parts.push((PLACES, i * PART, x.len(), name, store.wrap(&part_name(name), &raw)?));
+    }
+    for (kind, lo, n, name, body) in parts {
         listing += body.len();
         store.put(&part_name(name), body, false).await?;
         Rec::Part { kind, lo: lo as u32, name, n: n as u32 }.put(&mut v);
     }
-    w.segs.iter().for_each(|&(s, n)| Rec::Seg(s, n).put(&mut v));
-    let enc = seal(&v)?;
+    w.segs.iter().for_each(|&(s, n, id)| Rec::Seg(s, n, id).put(&mut v));
+    let enc = store.wrap("index", &v)?;
     let (stored, raw) = w.blocks.iter().fold((0u64, 0u64), |a, (l, _)| (a.0 + l.clen as u64, a.1 + l.rlen as u64));
     println!("{} items, {small_blocks} packed blocks, {} large blocks, {} MB became {} MB in {} objects, listing {} KB",
         t.len(), w.blocks.len() - small_blocks, raw >> 20, stored >> 20, w.seg, (listing + enc.len()) >> 10);

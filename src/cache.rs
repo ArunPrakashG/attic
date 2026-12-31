@@ -194,6 +194,8 @@ pub struct Cache {
     low: AtomicBool,
     /// The last try to send something failed.
     pub stuck: AtomicBool,
+    /// Blocks that are in the bucket, but not as they were stored there.
+    pub damaged: Mutex<HashMap<u32, Loc>>,
     evicting: AtomicBool,
     learn: bool,
     /// Blocks changed and not sent, and the changed blocks of large files that wait for the uploader.
@@ -254,13 +256,9 @@ fn read_padded(f: &File, buf: &mut [u8], pos: u64) -> io::Result<()> {
 fn few(pieces: u16) -> bool {
     pieces.count_ones() <= 2
 }
-/// Where a piece sits in the stored block.
-fn span(l: Loc, cuts: &Cuts, i: u32) -> (usize, usize) {
-    if l.clen == l.rlen {
-        return ((i * PIECE) as usize, ((i + 1) * PIECE).min(l.rlen) as usize);
-    }
-    let from = cuts[..i as usize].iter().sum::<u32>() as usize;
-    (from, from + cuts[i as usize] as usize)
+/// Whether asking again is no use: what arrived a second time is still not what was stored.
+fn hopeless(x: &io::Error, tries: u32) -> bool {
+    x.kind() == io::ErrorKind::InvalidData && tries > 1
 }
 /// Adds the content of a stored piece to raw.
 fn unpack(l: Loc, i: u32, data: &[u8], raw: &mut Vec<u8>) -> io::Result<()> {
@@ -286,7 +284,7 @@ impl Cache {
         Ok(Cache {
             store, journal, list, dir: dir.into(), small, large: Default::default(), t: Table::new(MAX_BLOCKS)?, met: Table::new(MAX_BLOCKS / GROUP as usize / 64)?, land: std::array::from_fn(|_| Mutex::new(())), order: vec![],
             clock: 1.into(), share: ((budget / BLOCK / 2) as u32).into(), third: std::env::var("ATTIC_APART").ok().and_then(|s| s.parse().ok()).unwrap_or(APART).max(3) / 3, began: Instant::now(), waiters: Default::default(), predict: Default::default(), guard: RwLock::new(()), pinned: Default::default(), shown: Default::default(), mount: OnceLock::new(),
-            prefetch_slots: Arc::new(Semaphore::new(8)), small_slots: Arc::new(Semaphore::new(48)), rt, count: 0.into(), loose: 0.into(), blind: 0.into(), readers: 0.into(), lone: 0.into(), missed: 0.into(), budget: (budget / BLOCK).max(16) as u32, limit: ((budget / BLOCK).max(16) as u32).into(), allowed: ((budget / BLOCK).max(16) as u32).into(), weight: Default::default(), squeezed: false.into(), weigh: Mutex::new((Instant::now(), Instant::now())), low: false.into(), stuck: false.into(),
+            prefetch_slots: Arc::new(Semaphore::new(8)), small_slots: Arc::new(Semaphore::new(48)), rt, count: 0.into(), loose: 0.into(), blind: 0.into(), readers: 0.into(), lone: 0.into(), missed: 0.into(), budget: (budget / BLOCK).max(16) as u32, limit: ((budget / BLOCK).max(16) as u32).into(), allowed: ((budget / BLOCK).max(16) as u32).into(), weight: Default::default(), squeezed: false.into(), weigh: Mutex::new((Instant::now(), Instant::now())), low: false.into(), stuck: false.into(), damaged: Default::default(),
             evicting: false.into(), learn, unsent: 0.into(), waiting: Default::default(), resting: 0.into(), arrived: Default::default(), arrivals: 0.into(), written: Default::default(), doomed: Default::default(),
             stalls: 0.into(), fetched: 0.into(), pieces: 0.into(),
         })
@@ -1239,7 +1237,7 @@ impl Cache {
             if how != How::Now {
                 let _ = x.used.compare_exchange(0, 1, Relaxed, Relaxed);
             }
-            let joins = run.last().is_some_and(|&last| last + 1 == b && end.seg == l.seg && end.off + end.clen == l.off && bytes + l.clen <= RUN_BYTES);
+            let joins = run.last().is_some_and(|&last| last + 1 == b && end.seg == l.seg && end.off + self.store.size(end) == l.off && bytes + l.clen <= RUN_BYTES);
             end = l;
             if !joins {
                 go(&mut run, bytes);
@@ -1265,9 +1263,9 @@ impl Cache {
         if run.is_empty() {
             return;
         }
-        let mut done = 0;
+        let (mut done, mut attempt) = (0, 0u32);
         // About 25 seconds in all, so that a short break in the line only looks like a slow read.
-        for attempt in 0..8u32 {
+        while attempt < 8 && done < run.len() {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis((100 << attempt).min(10_000))).await;
                 let _g = self.guard.read().unwrap();
@@ -1277,19 +1275,30 @@ impl Cache {
             }
             match self.fetch_once(&run, &mut done, Duration::from_secs(2 << attempt.min(4))).await {
                 Ok(()) => break,
-                Err(x) => eprintln!("fetch of {} blocks, try {}: {x}", run.len(), attempt + 1),
-            }
-        }
-        for &(b, l) in &run[done..] {
-            {
-                let _g = self.guard.write().unwrap();
-                if self.unchanged(b, l) {
-                    self.t[b].state.store(ABSENT, Release);
+                Err(x) => {
+                    eprintln!("fetch of {} blocks, try {}: {x}", run.len(), attempt + 1);
+                    attempt += 1;
+                    if hopeless(&x, attempt) {
+                        // Only this one. Those after it can be fine.
+                        let (b, l) = run[done];
+                        self.damaged.lock().unwrap().insert(b, l);
+                        self.give_up(b, l);
+                        (done, attempt) = (done + 1, 0);
+                    }
                 }
             }
-            self.wake(b, false);
         }
+        run[done..].iter().for_each(|&(b, l)| self.give_up(b, l));
         self.trim();
+    }
+    fn give_up(&self, b: u32, l: Loc) {
+        {
+            let _g = self.guard.write().unwrap();
+            if self.unchanged(b, l) {
+                self.t[b].state.store(ABSENT, Release);
+            }
+        }
+        self.wake(b, false);
     }
 
     async fn fetch_once(self: &Arc<Self>, run: &[(u32, Loc)], done: &mut usize, patience: Duration) -> io::Result<()> {
@@ -1297,26 +1306,26 @@ impl Cache {
         let silent = |_| io::Error::other("no answer in time");
         let (first, last) = (run[*done].1, run.last().unwrap().1);
         let key = format!("seg/{:08}", first.seg);
-        let r = tokio::time::timeout(patience, self.store.range(&key, first.off as u64, (last.off + last.clen - first.off) as u64)).await.map_err(silent)??;
+        let r = tokio::time::timeout(patience, self.store.range(&key, first.off as u64, (last.off + self.store.size(last) - first.off) as u64)).await.map_err(silent)??;
         let mut body = r.bytes_stream();
         let mut buf: Vec<u8> = Vec::with_capacity(first.clen as usize);
         while *done < run.len() {
             let (b, l) = run[*done];
-            let cuts = self.list.place(b).cuts;
+            let (cuts, size) = (self.list.place(b).cuts, self.store.size(l) as usize);
             let (mut i, pieces) = (0, if l.clen == l.rlen || cuts[0] != 0 { l.rlen.div_ceil(PIECE) } else { 0 });
-            while buf.len() < l.clen as usize {
+            while buf.len() < size {
                 let part = tokio::time::timeout(patience, body.next()).await.map_err(silent)?.ok_or_else(|| io::Error::other("the reply was cut short"))?.map_err(io::Error::other)?;
                 self.store.bytes.fetch_add(part.len() as u64, Relaxed);
                 buf.extend_from_slice(&part);
                 // Hand out the first pieces while the rest is still coming.
-                while buf.len() < l.clen as usize && i < pieces && span(l, &cuts, i).1 <= buf.len() && self.wanted_early(b) {
-                    let (from, to) = span(l, &cuts, i);
+                while buf.len() < size && i < pieces && self.store.span(l, &cuts, i).1 <= buf.len() && self.wanted_early(b) {
+                    let (from, to) = self.store.span(l, &cuts, i);
                     self.land(b, l, i, &buf[from..to])?;
                     self.wake_parts(b);
                     i += 1;
                 }
             }
-            let rest = buf.split_off(l.clen as usize);
+            let rest = buf.split_off(size);
             let data = std::mem::replace(&mut buf, rest);
             let me = self.clone();
             tokio::task::spawn_blocking(move || me.keep(b, l, cuts, data)).await.map_err(io::Error::other)??;
@@ -1336,7 +1345,12 @@ impl Cache {
             r = self.pieces_once(b, l, i, end, Duration::from_secs(2 << attempt.min(4))).await;
             match &r {
                 Ok(_) => break,
-                Err(x) => eprintln!("fetch of pieces of block {b}, try {}: {x}", attempt + 1),
+                Err(x) => {
+                    eprintln!("fetch of pieces of block {b}, try {}: {x}", attempt + 1);
+                    if hopeless(x, attempt + 1) {
+                        break;
+                    }
+                }
             }
         }
         let x = &self.t[b];
@@ -1356,8 +1370,8 @@ impl Cache {
             return Ok(false);
         }
         let cuts = place.cuts;
-        let (from, to) = (span(l, &cuts, i).0, span(l, &cuts, end - 1).1);
-        if to > l.clen as usize || from >= to {
+        let (from, to) = (self.store.span(l, &cuts, i).0, self.store.span(l, &cuts, end - 1).1);
+        if to > self.store.size(l) as usize || from >= to {
             return Ok(false);
         }
         let get = async {
@@ -1370,7 +1384,7 @@ impl Cache {
             return Err(io::Error::other("the reply was cut short"));
         }
         for i in i..end {
-            let s = span(l, &cuts, i);
+            let s = self.store.span(l, &cuts, i);
             if !self.land(b, l, i, &data[s.0 - from..s.1 - from])? {
                 return Ok(false);
             }
@@ -1386,7 +1400,7 @@ impl Cache {
             return Ok(false);
         }
         let mut raw = vec![];
-        unpack(l, i, data, &mut raw)?;
+        unpack(l, i, &self.store.piece(l, self.list.upload(l.seg), i, data)?, &mut raw)?;
         let _g = self.guard.read().unwrap();
         let _one = self.landing(b);
         if !same() {
@@ -1406,6 +1420,7 @@ impl Cache {
             self.wake(b, true);
             return Ok(());
         }
+        let data = self.store.block(l, self.list.upload(l.seg), &cuts, data)?;
         let raw = if l.clen == l.rlen {
             data
         } else if cuts[0] == 0 {

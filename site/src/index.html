@@ -136,7 +136,7 @@
 <section id="tools" class="wrap">
   <h2>Which tool fits you</h2>
   <div class="scroll"><table class="tools"><caption>What each tool is made for</caption><thead><tr><th scope="col">Tool</th><th scope="col">Files kept in</th><th scope="col">App costs</th><th scope="col">Runs on</th><th scope="col">Own encryption</th><th scope="col">Several PCs</th><th scope="col">Choose it when</th></tr></thead><tbody>
-    <tr class="us"><th scope="row">Attic</th><td data-l="Files kept in">Your own R2, S3 or similar</td><td data-l="App costs">Free, open source</td><td data-l="Runs on">Linux. Mac is being built</td><td data-l="Own encryption">Planned</td><td data-l="Several PCs">Planned</td><td data-l="Choose it when">You want more room on your PC for everyday work</td></tr>
+    <tr class="us"><th scope="row">Attic</th><td data-l="Files kept in">Your own R2, S3 or similar</td><td data-l="App costs">Free, open source</td><td data-l="Runs on">Linux. Mac is being built</td><td data-l="Own encryption">Optional, in the next release</td><td data-l="Several PCs">In the next release</td><td data-l="Choose it when">You want more room on your PC for everyday work</td></tr>
     <tr><th scope="row">ZeroFS</th><td data-l="Files kept in">Your own S3, Google or Azure storage</td><td data-l="App costs">Free, open source</td><td data-l="Runs on">Linux, Mac, FreeBSD</td><td data-l="Own encryption">Always</td><td data-l="Several PCs">Yes, through one server</td><td data-l="Choose it when">You need encryption today, or want to serve the drive to a network</td></tr>
     <tr><th scope="row">JuiceFS</th><td data-l="Files kept in">Your own, plus a database for the file list</td><td data-l="App costs">Free, open source</td><td data-l="Runs on">Linux, Mac, Windows</td><td data-l="Own encryption">Optional</td><td data-l="Several PCs">Yes, thousands</td><td data-l="Choose it when">Many servers work on the same files</td></tr>
     <tr><th scope="row">rclone mount</th><td data-l="Files kept in">Your own, on over 70 services</td><td data-l="App costs">Free, open source</td><td data-l="Runs on">Linux, Mac, Windows</td><td data-l="Own encryption">Optional</td><td data-l="Several PCs">Yes, with a delay</td><td data-l="Choose it when">You want to reach a service the others don’t support</td></tr>
@@ -155,9 +155,9 @@
   <p class="lead">There are no dates here. A step is done when it has held up in daily use.</p>
   <ol class="road">
     <li class="done"><h3>Works today</h3><ul><li><b>A full drive on Linux</b>Everything in the list above, in daily use.</li><li><b>Tested for bad days</b>Dropped lines and power cuts in the middle of a save.</li></ul></li>
-    <li class="now"><h3>Being built</h3><ul><li><b>One drive on several computers</b>It works in the newest code and comes with the next release. If two of them changed the same file, you keep both versions.</li><li><b>Faster build folders</b>Compiling a large project makes more files than the cache can hold. It should still run at close to SSD speed.</li><li><b>Mac version</b>It runs on a Mac already and needs more testing.</li><li><b>A long test with a real project</b>The source and builds of a large game live on the drive during daily work.</li></ul></li>
-    <li class=""><h3>Next</h3><ul><li><b>Encryption before upload</b>Your storage provider would hold only data it can’t read.</li><li><b>File tags</b>Labels and notes that some programs, such as the Mac’s Finder, attach to files.</li></ul></li>
-    <li class=""><h3>After that</h3><ul><li><b>First stable release</b>Attic stays experimental until encryption is in.</li></ul></li>
+    <li class="now"><h3>Being built</h3><ul><li><b>One drive on several computers</b>It works in the newest code and comes with the next release. If two of them changed the same file, you keep both versions.</li><li><b>Encryption before upload</b>A choice for new drives, also in the newest code and the next release. Your storage provider then holds only data it can’t read.</li><li><b>Faster build folders</b>Compiling a large project makes more files than the cache can hold. It should still run at close to SSD speed.</li><li><b>Mac version</b>It runs on a Mac already and needs more testing.</li><li><b>A long test with a real project</b>The source and builds of a large game live on the drive during daily work.</li></ul></li>
+    <li class=""><h3>Next</h3><ul><li><b>File tags</b>Labels and notes that some programs, such as the Mac’s Finder, attach to files.</li></ul></li>
+    <li class=""><h3>After that</h3><ul><li><b>First stable release</b>Attic stays experimental until the long test is done and encryption has held up in daily use.</li></ul></li>
   </ol>
 </div></section>
 
@@ -200,7 +200,7 @@
     <div><dt>It isn’t a backup</dt><dd>Delete a file in Attic and it’s gone from your storage too.</dd></div>
     <div><dt>Uncached files need a connection</dt><dd>Offline, only the files in your cache open.</dd></div>
     <div><dt>One computer at a time</dt><dd>With release 0.1.0, two computers must not use the same drive. The next release lets several share one.</dd></div>
-    <div><dt>No encryption of its own yet</dt><dd>R2 and S3 encrypt what they keep, but they hold the key.</dd></div>
+    <div><dt>Encryption comes with the next release</dt><dd>Until then, R2 and S3 encrypt what they keep, but they hold the key.</dd></div>
     <div><dt>Only Attic can read its storage</dt><dd>Files are packed and compressed. With rclone, for example, each file stays a separate file you can download from anywhere.</dd></div>
     <div><dt>No Windows version</dt><dd>Linux works today and the Mac is next.</dd></div>
   </dl>

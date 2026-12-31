@@ -619,8 +619,8 @@ impl Drive {
             let from = self.marks.lock().unwrap().seq + 1;
             let mut logs: Vec<Vec<u8>> = vec![];
             // Most of the time there is one or none.
-            let first = match self.store.get(&log_name(from)).await {
-                Ok(x) => unseal(&x)?,
+            let first = match self.store.records(&log_name(from)).await {
+                Ok(x) => x,
                 Err(x) if x.kind() == ErrorKind::NotFound => {
                     self.not_too_late(from - 1).await?;
                     return Ok(any);
@@ -638,8 +638,8 @@ impl Drive {
             let mut size = first.len();
             logs.push(first);
             while size < 32 << 20 {
-                match self.store.get(&log_name(from + logs.len() as u32)).await {
-                    Ok(x) => logs.push(unseal(&x)?),
+                match self.store.records(&log_name(from + logs.len() as u32)).await {
+                    Ok(x) => logs.push(x),
                     Err(x) if x.kind() == ErrorKind::NotFound => break,
                     Err(x) => return Err(x),
                 }
@@ -647,6 +647,7 @@ impl Drive {
             }
             self.with.crowd.store(self.cache.seconds().max(1), Relaxed);
             let (seq, raw) = (from + logs.len() as u32 - 1, logs.concat());
+            self.same_drive(&raw)?;
             // What a program wrote through a mapping of a file comes first.
             let mut wrote = vec![];
             Rec::each(&raw, |r| if let Rec::Did(id, w) = r && w & WROTE != 0 { wrote.push(id) })?;
@@ -700,15 +701,35 @@ impl Drive {
         if self.with.checked.load(Relaxed) + 86400 > today {
             return Ok(());
         }
-        if seq_of(&unseal(&self.store.get("index").await?)?)? > seq {
-            match self.store.get(&log_name(seq + 1)).await {
-                Err(x) if x.kind() == ErrorKind::NotFound => return Err(Error::other("this computer was away for too long to catch up with the others; start attic again")),
-                r => _ = r?,
+        for again in 0.. {
+            let raw = self.store.records("index").await?;
+            self.same_drive(&raw)?;
+            let at = seq_of(&raw)?;
+            if at > seq {
+                match self.store.get(&log_name(seq + 1)).await {
+                    Err(x) if x.kind() == ErrorKind::NotFound => return Err(Error::other("this computer was away for too long to catch up with the others; start attic again")),
+                    r => _ = r?,
+                }
+                return Ok(());
             }
-            return Ok(());
+            // The last log that this computer knows is there until the listing has everything in it.
+            if at == seq || self.store.exists(&log_name(seq)).await? {
+                break;
+            }
+            if again == 3 {
+                return Err(Error::new(ErrorKind::InvalidData, "the bucket is back in an older state than this computer knows, so nothing is sent"));
+            }
         }
         self.with.checked.store(today, Relaxed);
         Ok(())
+    }
+
+    /// Two drives with the same key must not be mixed up.
+    fn same_drive(&self, raw: &[u8]) -> io::Result<()> {
+        let mut ours = true;
+        let drive = self.marks.lock().unwrap().drive;
+        Rec::each(raw, |r| if let Rec::Count { drive: d, .. } = r { ours &= d == drive })?;
+        if ours { Ok(()) } else { Err(Error::new(ErrorKind::InvalidData, "something in this bucket belongs to another drive")) }
     }
 
     /// Looks up files in the bucket, with everything that belongs to them.
@@ -727,7 +748,7 @@ impl Drive {
         let index = Index::read(&self.store).await?;
         let mut logs = vec![];
         for n in index.seq + 1..=seq {
-            logs.push(unseal(&self.store.get(&log_name(n)).await?)?);
+            logs.push(self.store.records(&log_name(n)).await?);
         }
         let mut files: HashMap<u32, Old> = HashMap::new();
         for raw in index.parts_with(&self.store, FILES, ids.iter().copied()).await?.iter().chain(&logs) {
@@ -820,8 +841,8 @@ impl Drive {
         let who: HashSet<u64> = claims(&self.store).await?.iter().map(|o| o.who).filter(|&w| w != 0 && w != self.who).collect();
         let (mut least, when) = (None, now() / 1_000_000_000);
         for w in who {
-            let raw = match self.store.get(&note_name(w)).await {
-                Ok(x) => unseal(&x)?,
+            let raw = match self.store.records(&note_name(w)).await {
+                Ok(x) => x,
                 Err(x) if x.kind() == ErrorKind::NotFound => continue,
                 Err(x) => return Err(x),
             };
@@ -839,7 +860,7 @@ impl Drive {
 pub(super) async fn write_note(store: &Store, who: u64, seq: u32, when: i64) -> io::Result<()> {
     let mut v = vec![];
     Rec::Count { drive: when as u64, seq, seg: 0, block: 0 }.put(&mut v);
-    store.put(&note_name(who), seal(&v)?, false).await
+    store.put_records(&note_name(who), &v, false).await
 }
 fn note_name(who: u64) -> String {
     format!("seen/{who:016x}")
@@ -857,7 +878,7 @@ pub(super) struct Index {
 impl Index {
     pub async fn read(store: &Store) -> io::Result<Index> {
         let (x, tag) = store.get_tagged("index").await?;
-        let raw = unseal(&x)?;
+        let raw = store.unwrap("index", &x)?;
         let (mut seq, mut logs, mut parts) = (0, None, vec![]);
         Rec::each(&raw, |r| match r {
             Rec::Count { seq: s, .. } => seq = s,
@@ -874,7 +895,7 @@ impl Index {
         let names: HashSet<u64> = ids.filter_map(|id| parts[..parts.partition_point(|p| p.1 <= id)].last().map(|p| p.2)).filter(|&n| n != 0).collect();
         let mut v = vec![];
         for n in names {
-            v.push(unseal(&store.get(&part_name(n)).await?)?);
+            v.push(store.records(&part_name(n)).await?);
         }
         Ok(v)
     }

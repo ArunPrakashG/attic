@@ -178,6 +178,18 @@ pub const PIECE: u32 = 128 << 10;
 /// The stored length of every piece. All zeros: the block is stored uncompressed, or as a single piece.
 pub type Cuts = [u32; 8];
 
+/// Where a piece sits in the compressed block.
+pub fn span(l: Loc, cuts: &Cuts, i: u32) -> (usize, usize) {
+    if l.clen == l.rlen {
+        return ((i * PIECE) as usize, ((i + 1) * PIECE).min(l.rlen) as usize);
+    }
+    if cuts[0] == 0 && i == 0 && l.rlen <= PIECE {
+        return (0, l.clen as usize);
+    }
+    let from = cuts[..i as usize].iter().sum::<u32>() as usize;
+    (from, from + cuts[i as usize] as usize)
+}
+
 /// Compresses a block for the bucket.
 pub fn squeeze(raw: &[u8]) -> (Vec<u8>, Cuts) {
     let whole = || (raw.to_vec(), Cuts::default());
@@ -225,6 +237,7 @@ const PART: u8 = 17;
 const OWN: u8 = 19;
 const DID: u8 = 20;
 const THEIRS: u8 = 21;
+const SEG_ID: u8 = 22;
 
 pub enum Rec<'a> {
     Node { id: u32, node: Node, name: &'a [u8] },
@@ -233,8 +246,8 @@ pub enum Rec<'a> {
     Loc(u32, Loc),
     /// Follows the Loc of a block that is stored in several pieces.
     Cuts(u32, Cuts),
-    /// An object with content and its size; size 0 means it was deleted.
-    Seg(u32, u32),
+    /// An object with content, its size, and the random number of this upload if the drive is encrypted. Size 0: it was deleted.
+    Seg(u32, u32, u64),
     /// A part of the full listing: files (0) or places (1) from the number lo on, how many, and the object they are in; 0 when there are none.
     Part { kind: u32, lo: u32, name: u64, n: u32 },
     /// Which drive this is, the last log number, and the next free object and block numbers.
@@ -286,7 +299,8 @@ impl Rec<'_> {
                 w(CUTS, &[b]);
                 c.iter().for_each(|x| v.extend(x.to_le_bytes()));
             }
-            Rec::Seg(s, n) => w(SEG, &[s, n]),
+            Rec::Seg(s, n, 0) => w(SEG, &[s, n]),
+            Rec::Seg(s, n, id) => w(SEG_ID, &[s, n, id as u32, (id >> 32) as u32]),
             Rec::Part { kind, lo, name, n } => w(PART, &[kind, lo, name as u32, (name >> 32) as u32, n]),
             Rec::Count { drive, seq, seg, block } => w(COUNT, &[drive as u32, (drive >> 32) as u32, seq, seg, block]),
             Rec::Dirty(b) => w(DIRTY, &[b]),
@@ -310,7 +324,7 @@ impl Rec<'_> {
         while p < data.len() {
             let tag = data[p];
             p += 1;
-            let words = match tag { NODE => 4, DEAD | DIRTY | HERE | GONE | THEIRS => 1, RUN | BOOT => 4, UPTO => 2, LOC | COUNT | PART => 5, SEG | DID => 2, DATA => 3, CUTS => 9, OWN => 8, CUT | SENT | SYNC | SAVED => 0, _ => return Err(bad()) };
+            let words = match tag { NODE => 4, DEAD | DIRTY | HERE | GONE | THEIRS => 1, RUN | BOOT | SEG_ID => 4, UPTO => 2, LOC | COUNT | PART => 5, SEG | DID => 2, DATA => 3, CUTS => 9, OWN => 8, CUT | SENT | SYNC | SAVED => 0, _ => return Err(bad()) };
             let s = data.get(p..p + words * 4).ok_or_else(bad)?;
             p += words * 4;
             let w = |i: usize| u32::from_le_bytes(s[i * 4..i * 4 + 4].try_into().unwrap());
@@ -333,7 +347,8 @@ impl Rec<'_> {
                 RUN => Rec::Run(w(0), Run { k0: w(1), b0: w(2), count: w(3) }),
                 LOC => Rec::Loc(w(0), Loc { seg: w(1), off: w(2), clen: w(3), rlen: w(4) }),
                 CUTS => Rec::Cuts(w(0), std::array::from_fn(|i| w(i + 1))),
-                SEG => Rec::Seg(w(0), w(1)),
+                SEG => Rec::Seg(w(0), w(1), 0),
+                SEG_ID => Rec::Seg(w(0), w(1), w(2) as u64 | (w(3) as u64) << 32),
                 PART => Rec::Part { kind: w(0), lo: w(1), name: w(2) as u64 | (w(3) as u64) << 32, n: w(4) },
                 COUNT => Rec::Count { drive: w(0) as u64 | (w(1) as u64) << 32, seq: w(2), seg: w(3), block: w(4) },
                 DIRTY => Rec::Dirty(w(0)),
