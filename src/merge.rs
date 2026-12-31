@@ -123,11 +123,17 @@ impl Work<'_> {
     /// The file stays as it was here, content and all.
     fn stay(&mut self, id: u32, dir: u32, name: &[u8]) {
         let o = self.old[&id].clone();
+        if o.n.is_large() {
+            // The places that they tell of can be those of what they wrote before they deleted it, or even after.
+            self.mine.extend(o.blocks());
+        }
         self.row(id, &Node { parent: dir, ..o.n }, name, &o.runs);
         o.blocks().into_iter().for_each(|b| self.keep(b, !o.n.is_large()));
-        if o.n.is_packed() && self.t.list.place(o.n.first).loc.clen > 0 {
-            // For the others this block can be empty by now, so they hear again where it is.
-            self.put.insert(o.n.first);
+        // For the others these blocks can be empty by now, or hold what was written there last, so they hear again where they are.
+        for b in o.blocks() {
+            if self.d.cache.at(b).dirty.load(Acquire) == CLEAN && (o.n.is_large() || self.t.list.place(b).loc.clen > 0) {
+                self.put.insert(b);
+            }
         }
         self.kept.insert(id);
         self.redo.insert(id, WROTE | MOVED | SET);

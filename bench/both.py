@@ -233,6 +233,56 @@ for n, (who, by, data) in kept.items():
         fail(f"{n} was deleted by {by.name} while {who.name} had it open: {x}")
     os.close(fds[n])
 same(cs, "after deleted files were closed")
+# One moves large files that the other one writes anew or deletes, with a program still in some of them. They stay, whole, in one of
+# the versions from before they were deleted, and everyone has the same one: also who hears of it all at once, and who starts anew.
+for by, at_once in ((cs[0], False), (cs[1], False), (cs[0], True), (cs[1], True)):
+    to, files = cs[1 - by.n], {}
+    for size in (1 << 20, 3_300_000):
+        for how in ("open", "closed", "after"):
+            n, data = f"moved-{to.n}-{size}-{how}-{at_once:d}", rnd.randbytes(size)
+            files[n] = [data]
+            open(f"{by.root}/{n}", "wb").write(data)
+    same(cs, "with files to move")
+    [c.mode("nolog") for c in cs]
+    if at_once:
+        by.mode("dead")
+    fds = {}
+    for n, was in files.items():
+        os.rename(f"{by.root}/{n}", f"{by.root}/{n}-away")
+        fds[n] = os.open(f"{to.root}/{n}", os.O_RDWR)
+        if not n.endswith(f"after-{at_once:d}"):
+            was.append(rnd.randbytes(len(was[0])))
+            os.pwrite(fds[n], was[1], 0)
+            os.fsync(fds[n])
+        if "closed" in n:
+            os.close(fds.pop(n))
+    if at_once:
+        to.mode("ok")
+        to.sync()
+    time.sleep(3)  # for the content to be sent
+    [os.unlink(f"{to.root}/{n}") for n in files]
+    for n, fd in fds.items():
+        if "after" in n:
+            os.pwrite(fd, rnd.randbytes(len(files[n][0])), 0)
+            os.fsync(fd)
+    to.mode("ok")
+    to.sync()
+    time.sleep(2)
+    to.sync()
+    by.mode("ok")
+    when = f"after files moved by {by.name} were deleted by {to.name}" + ", all at once" * at_once
+    first, _ = same(cs, when)
+    for n, was in files.items():
+        if open(f"{to.root}/{n}-away", "rb").read() not in was:
+            fail(f"{when}: {n} is neither of the versions there were")
+    [os.close(fd) for fd in fds.values()]
+    for c in cs:
+        same(cs, f"{when}, closed")
+        c.down()
+        subprocess.run(["sudo", "rm", "-rf", c.cache])
+        c.up()
+        if same(cs, f"{when}, {c.name} with an empty cache")[0] != first:
+            fail(f"{when}: {c.name} with an empty cache shows something else")
 # A folder that is deleted here with a program still in it, and comes back because the other one put a file there.
 os.mkdir(f"{cs[0].root}/back")
 same(cs, "with a new folder")
