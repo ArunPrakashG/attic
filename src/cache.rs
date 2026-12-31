@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, OnceLock};
@@ -215,6 +215,10 @@ pub struct Cache {
 const PACKED_FILE: u32 = NONE;
 /// The mode of a content file that the kernel was given.
 const SHOWN: u32 = 0o444;
+
+fn all_blocks(runs: &[Run]) -> impl Iterator<Item = u32> + '_ {
+    runs.iter().flat_map(|r| r.b0..r.b0 + r.count)
+}
 
 /// The stretches of a file that take space on the disk.
 fn filled(f: &File) -> io::Result<Vec<(u64, u64)>> {
@@ -435,11 +439,22 @@ impl Cache {
                 ((from / BLOCK) as u32..to.div_ceil(BLOCK) as u32).filter(|&b| !self.present(b)).for_each(|b| punch(&self.small, b as u64 * BLOCK, BLOCK));
             }
         }
-        for f in fs::read_dir(self.dir.join("f"))? {
-            let f = f?;
-            let first: u32 = f.file_name().to_str().and_then(|s| s.parse().ok()).unwrap_or(NONE);
+        // All names first: renew() makes new files in this folder, and those would turn up on the way and be gone again.
+        // What a crash left of one goes before that, because the next one gets the same name.
+        let number = |f: &fs::DirEntry| f.file_name().to_str().and_then(|s| s.parse::<u32>().ok());
+        let (files, rest): (Vec<_>, Vec<_>) = fs::read_dir(self.dir.join("f"))?.collect::<io::Result<Vec<_>>>()?.into_iter().partition(|f| number(f).is_some());
+        for f in rest {
+            fs::remove_file(f.path())?;
+        }
+        for f in files {
+            let first = number(&f).unwrap_or(NONE);
             let runs = self.list.runs(first);
             if runs.is_empty() {
+                fs::remove_file(f.path())?;
+                continue;
+            }
+            // Another file took over its content, see hand_over().
+            if f.metadata()?.nlink() > 1 && !all_blocks(&runs).any(|b| self.present(b)) {
                 fs::remove_file(f.path())?;
                 continue;
             }
@@ -567,13 +582,13 @@ impl Cache {
         }
     }
     /// A new, empty packed block, ready to be written.
-    pub fn new_packed(&self) -> u32 {
-        let b = self.list.new_packed();
+    pub fn new_packed(&self) -> Option<u32> {
+        let b = self.list.new_packed()?;
         self.meet(b);
         self.t[b].state.store(PRESENT, Release);
         self.count.fetch_add(1, Relaxed);
         self.dirtied(b);
-        b
+        Some(b)
     }
 
     /// Notes that the kernel gets this file. The mode of the file says it too, for the time after a crash.
@@ -770,21 +785,15 @@ impl Cache {
     /// deleted. Without it, they are the end of a file that was cut short, or packed blocks without files.
     pub fn forget(&self, blocks: &[u32], gone: Option<u32>) {
         let _g = self.guard.write().unwrap();
+        self.forget_now(blocks, gone);
+    }
+    /// The same, for a caller who holds the guard alone.
+    pub fn forget_now(&self, blocks: &[u32], gone: Option<u32>) {
         for &b in blocks {
-            let x = &self.t[b];
-            if gone.is_none() && (self.present(b) || x.parts.load(Acquire) != 0) && let Ok((f, pos)) = self.place(b) {
+            if gone.is_none() && (self.present(b) || self.t[b].parts.load(Acquire) != 0) && let Ok((f, pos)) = self.place(b) {
                 punch(f.as_deref().unwrap_or(&self.small), pos, BLOCK);
             }
-            if x.parts.load(Acquire) != 0 {
-                self.no_parts(b);
-            }
-            // Only written when needed, because a large file can have many blocks that were never used.
-            if x.state.load(Acquire) != ABSENT && x.state.swap(ABSENT, AcqRel) == PRESENT {
-                self.count.fetch_sub(1, Relaxed);
-            }
-            if x.dirty.load(Acquire) != CLEAN && x.dirty.swap(CLEAN, AcqRel) != CLEAN {
-                self.unsent.fetch_sub(1, Relaxed);
-            }
+            self.outdated(b);
         }
         match gone {
             None => self.list.clear(blocks),
@@ -795,6 +804,91 @@ impl Cache {
                 self.doomed.lock().unwrap().push(first);
             }
         }
+    }
+
+    /// What is here of a block does not count any more. The caller holds the guard alone.
+    pub fn outdated(&self, b: u32) {
+        let x = &self.t[b];
+        if x.parts.load(Acquire) != 0 {
+            self.no_parts(b);
+        }
+        // Only written when needed, because a large file can have many blocks that were never used.
+        if x.state.load(Acquire) != ABSENT && x.state.swap(ABSENT, AcqRel) == PRESENT {
+            self.count.fetch_sub(1, Relaxed);
+        }
+        if x.dirty.load(Acquire) != CLEAN && x.dirty.swap(CLEAN, AcqRel) != CLEAN {
+            self.unsent.fetch_sub(1, Relaxed);
+        }
+    }
+    /// Nothing of this block is here.
+    pub fn nothing(&self, b: u32) -> bool {
+        self.t[b].state.load(Acquire) == ABSENT && self.t[b].parts.load(Acquire) == 0
+    }
+    /// The block is stored somewhere else now, with the same content. A fetch under way is not wanted any more.
+    pub fn relocated(&self, b: u32) {
+        if self.t[b].state.load(Acquire) != ABSENT && !self.present(b) {
+            self.t[b].state.store(ABSENT, Release);
+        }
+    }
+    /// Frees the room of blocks that were outdated, once the list says so on the disk. The caller holds the guard alone.
+    pub fn clear_out(&self, blocks: &HashSet<u32>) -> io::Result<()> {
+        let mut files: HashMap<u32, Vec<u32>> = HashMap::new();
+        for &b in blocks {
+            match self.list.place(b) {
+                Place { key: DEAD_KEY, .. } => {}
+                Place { key: PACKED, .. } => punch(&self.small, b as u64 * BLOCK, BLOCK),
+                p => files.entry(p.key - 1).or_default().push(p.k),
+            }
+        }
+        for (first, gone) in files {
+            if !self.dir.join("f").join(first.to_string()).exists() {
+                continue;
+            }
+            let f = self.file(first)?;
+            if self.shown.lock().unwrap().contains(&first) {
+                // A program can have it mapped, and keeps what it has.
+                let runs = self.list.runs(first);
+                self.renew(first, &f, runs.iter().flat_map(|r| (0..r.count).filter(|i| !self.nothing(r.b0 + i)).map(|i| r.k0 + i)))?;
+                self.shown.lock().unwrap().remove(&first);
+            } else {
+                gone.iter().for_each(|&k| punch(&f, k as u64 * BLOCK, BLOCK));
+            }
+        }
+        Ok(())
+    }
+    /// Another file takes over all content that is here of a large one: pairs of old and new block numbers. The old
+    /// name of the content file stays until the list is on the disk; then comes left(). The caller holds the guard alone.
+    pub fn hand_over(&self, from: u32, to: u32, pairs: &[(u32, u32)]) -> io::Result<()> {
+        let (old, new) = (self.dir.join("f").join(from.to_string()), self.dir.join("f").join(to.to_string()));
+        match fs::hard_link(&old, &new) {
+            Err(x) if x.kind() != io::ErrorKind::NotFound => return Err(x),
+            _ => File::open(self.dir.join("f"))?.sync_all()?,
+        }
+        if self.shown.lock().unwrap().contains(&from) {
+            self.shown.lock().unwrap().insert(to);
+        }
+        for &(a, b) in pairs {
+            let (x, y) = (&self.t[a], &self.t[b]);
+            if self.present(a) {
+                self.meet(b);
+                y.stamp.store(x.stamp.load(Relaxed), Relaxed);
+                y.wrote.store(x.wrote.load(Relaxed), Relaxed);
+                y.state.store(PRESENT, Release);
+                x.state.store(ABSENT, Release);
+                if x.dirty.swap(CLEAN, AcqRel) != CLEAN {
+                    y.dirty.store(DIRTY, Release);
+                    self.waiting.lock().unwrap().push(b);
+                }
+            } else if self.t[a].parts.load(Acquire) != 0 {
+                self.no_parts(a);
+            }
+        }
+        Ok(())
+    }
+    pub fn left(&self, first: u32) {
+        self.large.lock().unwrap().remove(&first);
+        self.shown.lock().unwrap().remove(&first);
+        let _ = fs::remove_file(self.dir.join("f").join(first.to_string()));
     }
 
     /// Puts all content written so far on the disk.
@@ -1443,6 +1537,20 @@ impl Cache {
                 me.leave_room();
             });
         }
+    }
+    /// No room is made as long as this is kept. What is being dropped counts as on its way, and that must not be mixed up
+    /// with a block that was changed elsewhere and is asked for again. Nothing may be locked by the caller yet.
+    pub fn hold_still(&self) -> impl Drop + '_ {
+        struct Still<'a>(&'a AtomicBool);
+        impl Drop for Still<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Release);
+            }
+        }
+        while self.evicting.swap(true, AcqRel) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Still(&self.evicting)
     }
     fn blocks_of(&self, first: u32) -> Vec<u32> {
         self.list.runs(first).iter().flat_map(|r| r.b0..r.b0 + r.count).collect()

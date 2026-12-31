@@ -5,6 +5,7 @@ use crate::cache::*;
 use crate::journal::{Journal, Safe};
 use crate::list::*;
 use crate::lock::{Mutex, MutexGuard, RwLock};
+use crate::own::*;
 use crate::store::Store;
 use crate::tree::*;
 use futures_util::StreamExt;
@@ -16,6 +17,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
+
+#[path = "merge.rs"]
+mod merge;
+use merge::*;
+pub use merge::Tell;
 
 /// A small file that is being written, kept in memory until it is closed.
 struct Buf {
@@ -74,13 +80,18 @@ fn path_of(t: &Tree, id: u32, dirs: &mut HashMap<u32, Vec<u8>>) -> Vec<u8> {
     p
 }
 
+/// Files with what was done to them, see WROTE.
+type Done = HashMap<u32, u8>;
+fn add(to: &mut Done, more: impl IntoIterator<Item = (u32, u8)>) {
+    more.into_iter().for_each(|(id, what)| *to.entry(id).or_default() |= what);
+}
+
 /// What the bucket does not know yet, and the counters.
 #[derive(Default)]
 struct Marks {
     drive: u64,
     seq: u32,
-    seg: u32,
-    nodes: HashSet<u32>,
+    nodes: Done,
     /// One of them that was not fully sent when somebody last looked.
     waits_for: u32,
     blocks: HashSet<u32>,
@@ -88,7 +99,7 @@ struct Marks {
     /// Counts every change, to see whether there was one.
     edits: u64,
     /// Files, blocks and objects in the log object that is on its way.
-    going: (Vec<u32>, Vec<u32>, Vec<u32>),
+    going: (Vec<(u32, u8)>, Vec<u32>, Vec<u32>),
 }
 
 /// Limits that a test makes small, so that rare things happen often.
@@ -104,14 +115,19 @@ pub struct Limits {
     notes: u64,
     /// Seconds without changes after which the bucket is put in order in any case.
     rest: u32,
+    /// How many numbers of each kind this computer claims at a time.
+    claim: [u32; 3],
+    /// Seconds between two looks for changes of other computers, and between two notes for them.
+    look: u64,
+    note: i64,
 }
 impl Limits {
     pub fn new(list_mb: u32) -> Limits {
         if std::env::var_os("ATTIC_SMALL").is_some() {
-            return Limits { list_mb: 1, groups: 2, logs: 3, waste: 1 << 20, notes: 200 << 10, rest: 5 };
+            return Limits { list_mb: 1, groups: 2, logs: 3, waste: 1 << 20, notes: 200 << 10, rest: 5, claim: [4000, 2000, 600], look: 1, note: 3 };
         }
         // A quarter of the memory goes to the places of blocks, 4 KiB for each 64 of them.
-        Limits { list_mb: list_mb - list_mb / 4, groups: (list_mb << 12) as usize / GROUP as usize, logs: 50, waste: 256 << 20, notes: 8 << 20, rest: 600 }
+        Limits { list_mb: list_mb - list_mb / 4, groups: (list_mb << 12) as usize / GROUP as usize, logs: 50, waste: 256 << 20, notes: 8 << 20, rest: 600, claim: [1 << 20, 1 << 22, 1 << 20], look: 5, note: 600 }
     }
 }
 /// Whether so little of a packed block is still in use that its files are better packed anew.
@@ -165,6 +181,13 @@ pub struct Drive {
     tidied: AtomicU32,
     pub sending: tokio::sync::Mutex<()>,
     flying: tokio::sync::Semaphore,
+    /// The claims of this computer, the numbers for uploads, and how many block numbers a file needs that has to wait for them.
+    mine: tokio::sync::Mutex<Mine>,
+    segs: Numbers,
+    short: AtomicU32,
+    /// This computer's name for itself on this drive.
+    who: u64,
+    pub with: With,
     dir: PathBuf,
     _lock: File,
 }
@@ -203,10 +226,17 @@ impl Drive {
         let limits = Limits::new(list_mb.max(4));
         let list = Arc::new(List::open(dir, limits.list_mb, limits.groups)?);
         let (mut m, mut next, number) = (Marks::default(), 0, list.journal());
+        // A new list does not know which numbers this computer used, so it starts over with new ones.
+        let mut mine = if number > 0 { Mine::read(dir)? } else { Mine::new(dir)? };
+        let segs = Numbers::new(mine.ranges(SEGS));
+        list.blocks.set(mine.ranges(BLOCKS));
+        list.ids.set(mine.ranges(IDS));
         // Content that a power cut kept in the journal only.
         let mut saved: Vec<(u32, u32, Vec<u8>)> = vec![];
         // Records since the last mark; the ones before it were in the log object under way.
-        let mut cut = (HashSet::new(), HashSet::new(), HashSet::new());
+        let mut cut = (Done::new(), HashSet::new(), HashSet::new());
+        // Whether these records came from another computer, and what was done to the last file before its record here.
+        let (mut theirs, mut before) = (false, 0);
         let mut state: HashMap<u32, (bool, bool)> = HashMap::new();
         // Files and blocks that the listing in the bucket may not have as they are here.
         let mut touched = (HashSet::new(), HashSet::new());
@@ -215,12 +245,34 @@ impl Drive {
             clean = Journal::read(dir, number, |r| {
                 list.apply(r);
                 match *r {
-                    Rec::Node { id, .. } | Rec::Dead(id) => {
-                        m.nodes.insert(id);
+                    Rec::Theirs(on) => theirs = on,
+                    Rec::Node { id, .. } | Rec::Dead(id) if theirs => {
+                        m.nodes.remove(&id);
+                        cut.0.remove(&id);
                         touched.0.insert(id);
                     }
-                    Rec::Run(_, r) => next = next.max(r.b0 + r.count),
+                    Rec::Loc(b, _) if theirs => {
+                        m.blocks.remove(&b);
+                        cut.1.remove(&b);
+                        touched.1.insert(b);
+                        next = next.max(b + 1);
+                    }
+                    Rec::Count { .. } | Rec::Seg(..) | Rec::Did(..) if theirs => {}
+                    Rec::Node { id, .. } | Rec::Dead(id) => {
+                        list.ids.used(id);
+                        before = m.nodes.get(&id).copied().unwrap_or(0);
+                        // A version from before there were these marks says nothing after it.
+                        let file = matches!(r, Rec::Node { node, .. } if !node.is_dir());
+                        m.nodes.insert(id, if file { WROTE | MOVED | SET } else { before });
+                        touched.0.insert(id);
+                    }
+                    Rec::Did(id, what) => _ = m.nodes.insert(id, before | what),
+                    Rec::Run(_, r) => {
+                        list.blocks.used(r.b0 + r.count - 1);
+                        next = next.max(r.b0 + r.count);
+                    }
                     Rec::Loc(b, _) => {
+                        list.blocks.used(b);
                         m.blocks.insert(b);
                         touched.1.insert(b);
                         next = next.max(b + 1);
@@ -230,10 +282,14 @@ impl Drive {
                     }
                     Rec::Seg(s, _) => {
                         m.new_segs.insert(s);
-                        m.seg = m.seg.max(s + 1);
+                        segs.used(s);
                     }
-                    Rec::Count { drive, seq, seg, block } => (m.drive, m.seq, m.seg, next) = (drive, seq, m.seg.max(seg), next.max(block)),
+                    Rec::Count { drive, seq, seg, block } => {
+                        segs.used(seg.saturating_sub(1));
+                        (m.drive, m.seq, next) = (drive, seq, next.max(block));
+                    }
                     Rec::Dirty(b) => {
+                        list.blocks.used(b);
                         state.insert(b, (true, true));
                         next = next.max(b + 1);
                     }
@@ -246,7 +302,7 @@ impl Drive {
                     Rec::Sync => saved.clear(),
                     // A try that failed leaves its mark too, so what was before that one still counts.
                     Rec::Cut => {
-                        cut.0.extend(std::mem::take(&mut m.nodes));
+                        add(&mut cut.0, std::mem::take(&mut m.nodes));
                         cut.1.extend(std::mem::take(&mut m.blocks));
                         cut.2.extend(std::mem::take(&mut m.new_segs));
                     }
@@ -254,33 +310,48 @@ impl Drive {
                     _ => {}
                 }
             })?;
-            m.nodes.extend(cut.0);
+            add(&mut m.nodes, cut.0);
             m.blocks.extend(cut.1);
             m.new_segs.extend(cut.2);
-            // Start at once from what is known here; only look whether another computer changed the drive.
-            let look = tokio::time::timeout(Duration::from_millis(1500), store.get(&log_name(m.seq + 1))).await;
-            if let Ok(Ok(theirs)) = look {
+            // Start at once from what is known here. What other computers changed comes soon after, unless this one was
+            // away for so long that a part of it is gone.
+            let late = async { Ok::<_, Error>(Index::read(&store).await?.seq > m.seq && !store.exists(&log_name(m.seq + 1)).await?) };
+            if let Ok(Ok(true)) = tokio::time::timeout(Duration::from_millis(1500), late).await {
                 if m.nodes.is_empty() && m.blocks.is_empty() && state.values().all(|s| !s.1) {
-                    eprintln!("another computer changed this drive; reading its listing again");
-                    drop(list);
-                    for f in ["list", "list-wal", "list-shm"] {
-                        if let Err(x) = fs::remove_file(dir.join(f)) && x.kind() != ErrorKind::NotFound {
-                            return Err(x);
-                        }
-                    }
-                    drop(lock);
-                    return Box::pin(Drive::open(store, dir, budget, learn, list_mb)).await;
+                    return Self::start_over(store, dir, budget, learn, list_mb, list, lock).await;
                 }
-                // Our own object can be there without us knowing, when the reply was lost in a crash.
-                if !is_ours(&unseal(&theirs)?, m.drive, m.seq + 1, &fs::read(dir.join("sending")).unwrap_or_default()) {
-                    return Err(Error::other("another computer changed this drive, and there are changes here that were not sent; not mounting, so that nothing gets lost"));
-                }
-                m.seq += 1;
+                return Err(Error::other("this computer was away for too long to catch up with the others, and there are changes here that were not sent; not mounting, so that nothing gets lost"));
             }
         } else {
-            (m.drive, m.seq, m.seg, next) = load(&store, &list, &mut touched).await?;
+            let (drive, seq, seg, block, made) = match load(&store, &list, &mut touched).await {
+                // Another computer wrote the listing anew meanwhile.
+                Err(x) if x.kind() == ErrorKind::Interrupted => return Self::start_over(store, dir, budget, learn, list_mb, list, lock).await,
+                r => r?,
+            };
+            (m.drive, m.seq, next) = (drive, seq, block);
+            list.next.fetch_max(next, Relaxed);
+            let used = [list.next.load(Relaxed), list.next_id.load(Relaxed), seg];
+            // Whoever has a claim is waited for, so the others must know at once that this computer is there.
+            write_note(&store, mine.who, 0, now() / 1_000_000_000).await?;
+            mine.claim(&store, dir, limits.claim, used, limits.claim, made).await?;
         }
-        list.next.store(next, Relaxed);
+        list.next.fetch_max(next, Relaxed);
+        segs.used(list.number(mine.ranges(BLOCKS), mine.ranges(IDS), next).saturating_sub(1));
+        segs.set(mine.ranges(SEGS));
+        if mine.claims.is_empty() {
+            // This drive is from before there were claims. Without a connection that waits until something is sent.
+            let used = [list.blocks.next(), list.ids.next(), segs.next()];
+            let r = tokio::time::timeout(Duration::from_millis(3000), mine.claim(&store, dir, limits.claim, used, limits.claim, true)).await;
+            if let Ok(Err(x)) = r && x.kind() == ErrorKind::AlreadyExists {
+                if !m.nodes.is_empty() || !m.blocks.is_empty() || state.values().any(|s| s.1) {
+                    return Err(Error::other("another computer changed this drive, and there are changes here that were not sent; not mounting, so that nothing gets lost"));
+                }
+                return Self::start_over(store, dir, budget, learn, list_mb, list, lock).await;
+            }
+            list.blocks.set(mine.ranges(BLOCKS));
+            list.ids.set(mine.ranges(IDS));
+            segs.set(mine.ranges(SEGS));
+        }
         touched.0.extend(list.finish(&touched.0));
         list.changed(FILES, touched.0.into_iter());
         list.changed(PLACES, touched.1.into_iter());
@@ -313,11 +384,11 @@ impl Drive {
         let d = Drive {
             tree: RwLock::new(Tree::new(list)), cache: Arc::new(cache), journal: journal.clone(), store, bufs: Default::default(), nbufs: 0.into(),
             packs: Mutex::new(Packs { sealed: packs.into_iter().collect(), ..Default::default() }), marks: Mutex::new(m), opens: Default::default(), walks: Default::default(), strolls: Default::default(), changed: Default::default(),
-            often: Default::default(), last_commit: 0.into(), limits, messy: false.into(), made: Default::default(), tidied: 0.into(), sending: Default::default(), flying: tokio::sync::Semaphore::new(FLYING), dir: dir.into(), _lock: lock,
+            often: Default::default(), last_commit: 0.into(), limits, messy: false.into(), made: Default::default(), tidied: 0.into(), sending: Default::default(), flying: tokio::sync::Semaphore::new(FLYING), who: mine.who, with: With { computer: computer(), ..Default::default() }, mine: tokio::sync::Mutex::new(mine), segs, short: 0.into(), dir: dir.into(), _lock: lock,
         };
         if !clean {
             // An object of the program that crashed may still arrive in the bucket. Its number is not used again.
-            d.marks.lock().unwrap().seg += 256;
+            d.segs.skip(256);
         }
         if clean {
             journal.begin();
@@ -329,6 +400,52 @@ impl Drive {
         Ok(d)
     }
 
+    /// Opens the drive once more with the listing from the bucket.
+    async fn start_over(store: Arc<Store>, dir: &Path, budget: u64, learn: bool, list_mb: u32, list: Arc<List>, lock: File) -> io::Result<Drive> {
+        eprintln!("reading the listing of this drive again");
+        drop(list);
+        for f in ["list", "list-wal", "list-shm"] {
+            if let Err(x) = fs::remove_file(dir.join(f)) && x.kind() != ErrorKind::NotFound {
+                return Err(x);
+            }
+        }
+        drop(lock);
+        Box::pin(Drive::open(store, dir, budget, learn, list_mb)).await
+    }
+    /// Claims more numbers when few are left. Nothing may be sent before the first claim, because another
+    /// computer could be using the same numbers.
+    pub async fn numbers(&self) -> io::Result<()> {
+        let list = &self.cache.list;
+        let (left, short) = ([list.blocks.left(), list.ids.left(), self.segs.left()], self.short.load(Acquire));
+        let mut m = self.mine.lock().await;
+        let mut want = std::array::from_fn(|k| if left[k] < self.limits.claim[k] / 4 { self.limits.claim[k] } else { 0 });
+        if short > list.blocks.left() {
+            want[BLOCKS] = self.limits.claim[BLOCKS].max(short.saturating_mul(2).min(short.saturating_add(1 << 20)));
+        }
+        if m.claims.is_empty() || want != [0; 3] {
+            let had = m.claims.is_empty();
+            if had {
+                write_note(&self.store, self.who, 0, now() / 1_000_000_000).await?;
+            }
+            let used = [list.blocks.next(), list.ids.next(), self.segs.next()];
+            m.claim(&self.store, &self.dir, want, used, self.limits.claim, had).await?;
+            list.blocks.set(m.ranges(BLOCKS));
+            list.ids.set(m.ranges(IDS));
+            self.segs.set(m.ranges(SEGS));
+        }
+        self.short.try_update(AcqRel, Acquire, |n| (n <= list.blocks.left()).then_some(0)).ok();
+        Ok(())
+    }
+    /// Waits for new numbers when a program makes files faster than they are claimed.
+    pub fn enough(&self, rt: &tokio::runtime::Handle) {
+        if self.cache.list.ids.left() < 64 {
+            let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(20), self.numbers()).await });
+        }
+    }
+    /// Says who wrote something in the bucket. Versions that know nothing of claims stop at it.
+    fn sign(&self) -> Rec<'static> {
+        Rec::Own(Own { who: self.who, of: [[0; 2]; 3] })
+    }
     /// Commits the list and starts a new journal. The caller makes sure that nothing is being sent. end: this is the last step of a clean stop.
     fn checkpoint(&self, end: bool) -> io::Result<()> {
         // Most of the content goes to the disk before anyone has to wait for it.
@@ -351,10 +468,12 @@ impl Drive {
         let mut v = vec![];
         {
             let m = self.marks.lock().unwrap();
-            Rec::Count { drive: m.drive, seq: m.seq, seg: m.seg, block: t.list.next.load(Acquire) }.put(&mut v);
+            Rec::Count { drive: m.drive, seq: m.seq, seg: self.segs.next(), block: t.list.next.load(Acquire) }.put(&mut v);
             Rec::Cut.put(&mut v);
             Rec::Sent.put(&mut v);
-            m.nodes.iter().chain(&m.going.0).for_each(|&id| t.put_node(&mut v, id));
+            let mut nodes = m.nodes.clone();
+            add(&mut nodes, m.going.0.iter().copied());
+            nodes.into_iter().for_each(|(id, what)| t.put_change(&mut v, id, what));
             m.blocks.iter().chain(&m.going.1).for_each(|&b| self.cache.put_place(b, &mut v));
             m.new_segs.iter().chain(&m.going.2).for_each(|&s| Rec::Seg(s, t.list.seg_size(s)).put(&mut v));
             // What was just fetched is noted later, once it is on the disk.
@@ -367,7 +486,7 @@ impl Drive {
                 }
             }
         }
-        self.journal.turn(&v, end, |n| t.list.commit(n))?;
+        self.journal.turn(&v, end, |n| t.list.commit(n, self.segs.next()))?;
         if !end {
             self.journal.begin();
         }
@@ -375,14 +494,14 @@ impl Drive {
     }
 
     /// Notes a changed file or folder, for the journal and the next log object.
-    fn log(&self, t: &Tree, ids: &[u32]) {
+    fn log(&self, t: &Tree, done: &[(u32, u8)]) {
         {
             let mut m = self.marks.lock().unwrap();
-            m.nodes.extend(ids);
+            add(&mut m.nodes, done.iter().copied());
             m.edits += 1;
         }
-        ids.iter().for_each(|&id| t.save(id));
-        self.journal.add(|v| ids.iter().for_each(|&id| t.put_node(v, id)));
+        done.iter().for_each(|x| t.save(x.0));
+        self.journal.add(|v| done.iter().for_each(|&(id, what)| t.put_change(v, id, what)));
     }
 
     // ---- reading ----
@@ -444,16 +563,30 @@ impl Drive {
     }
     /// Fetches a stretch of a file.
     pub async fn bring(&self, id: u32, off: u64, len: usize) -> Res<()> {
-        let want: Vec<(u32, u32, u32)> = {
+        self.bring_all(|| {
             let t = self.tree.read().unwrap();
             let n = t.get(id).ok_or(libc::ENOENT)?;
             let len = (len as u64).min(n.size.saturating_sub(off)) as usize;
-            if len == 0 {
+            Ok(if len == 0 { vec![] } else { Self::pieces(&t, &n, off, len).into_iter().filter(|x| x.0 != NONE).map(|(b, at, l)| (b, at, at + l as u32)).collect() })
+        }).await
+    }
+    /// Fetches what a file needs. When it is somewhere else by the time that fails, because another computer packed it
+    /// anew or changed it, that was no error, and the new place is asked.
+    async fn bring_all(&self, wanted: impl Fn() -> Res<Vec<(u32, u32, u32)>>) -> Res<()> {
+        let places = |want: &[(u32, u32, u32)]| want.iter().map(|x| self.cache.list.place(x.0).loc).collect::<Vec<_>>();
+        let mut want = wanted()?;
+        for _ in 0..20 {
+            let was = places(&want);
+            if self.cache.ensure(&want).await {
                 return Ok(());
             }
-            Self::pieces(&t, &n, off, len).into_iter().filter(|x| x.0 != NONE).map(|(b, at, l)| (b, at, at + l as u32)).collect()
-        };
-        if self.cache.ensure(&want).await { Ok(()) } else { Err(libc::EIO) }
+            let now = wanted()?;
+            if now == want && places(&now) == was {
+                break;
+            }
+            want = now;
+        }
+        Err(libc::EIO)
     }
     pub async fn read_wait(&self, id: u32, off: u64, len: usize) -> Res<Vec<u8>> {
         for _ in 0..20 {
@@ -515,37 +648,49 @@ impl Drive {
                     self.tree.write().unwrap().change(id, |n| (n.size, n.mtime) = (size, now()));
                     return Ok(true);
                 }
-                self.grow_up(&mut bufs, id, end)?;
+                if !self.grow_up(&mut bufs, id, end)? {
+                    return Ok(false);
+                }
             }
         }
         let _g = self.cache.guard.read().unwrap();
         self.write_large(id, off, data)
     }
-    /// Gives a small file, whose content is in memory, blocks of its own.
-    fn grow_up(&self, bufs: &mut Bufs, id: u32, size: u64) -> Res<()> {
-        let data = bufs.remove(&id).map(|b| b.data).unwrap_or_default();
-        self.nbufs.store(bufs.len(), Release);
+    /// Gives a small file, whose content is in memory, blocks of its own. False when it has to wait for block numbers.
+    fn grow_up(&self, bufs: &mut Bufs, id: u32, size: u64) -> Res<bool> {
         let _g = self.cache.guard.read().unwrap();
         {
             let t = self.tree.write().unwrap();
-            let first = t.list.new_run(id, None, 0, (size.div_ceil(BLOCK) as u32).max(16));
+            let count = (size.div_ceil(BLOCK) as u32).max(16);
+            let Some(first) = t.list.new_run(id, None, 0, count) else {
+                self.short.fetch_max(count, AcqRel);
+                return Ok(false);
+            };
             t.change(id, |n| n.make_large(first));
             // The size stays what it was; writing the content below keeps it that way.
-            self.log(&t, &[id]);
+            self.log(&t, &[(id, WROTE)]);
         }
+        let data = bufs.remove(&id).map(|b| b.data).unwrap_or_default();
+        self.nbufs.store(bufs.len(), Release);
         if !data.is_empty() {
             self.write_large(id, 0, &data)?;
         }
-        Ok(())
+        Ok(true)
     }
-    /// Makes sure a large file has blocks up to a size.
-    fn make_room(&self, t: &Tree, id: u32, size: u64) {
-        let Some(n) = t.get(id) else { return };
+    /// Makes sure a large file has blocks up to a size. False when it has to wait for block numbers.
+    fn make_room(&self, t: &Tree, id: u32, size: u64) -> bool {
+        let Some(n) = t.get(id) else { return true };
         let (have, need) = (t.room(&n), size.div_ceil(BLOCK) as u32);
         if need > have {
-            t.list.new_run(id, Some(n.first), have, (need - have).max(have.min(1 << 16)));
-            self.log(t, &[id]);
+            let count = need - have;
+            let more = |count| t.list.new_run(id, Some(n.first), have, count);
+            if more(count.max(have.min(1 << 16))).or_else(|| more(count)).is_none() {
+                self.short.fetch_max(count, AcqRel);
+                return false;
+            }
+            self.log(t, &[(id, WROTE)]);
         }
+        true
     }
     /// The caller holds the guard.
     fn write_large(&self, id: u32, off: u64, data: &[u8]) -> Res<bool> {
@@ -559,7 +704,9 @@ impl Drive {
             Some(p) => p,
             None => {
                 let t = self.tree.write().unwrap();
-                self.make_room(&t, id, end);
+                if !self.make_room(&t, id, end) {
+                    return Ok(false);
+                }
                 let n = t.get(id).ok_or(libc::ENOENT)?;
                 Self::pieces(&t, &n, off, data.len())
             }
@@ -579,6 +726,9 @@ impl Drive {
     }
     /// Waits for room and fetches the blocks that a write changes only in part.
     pub async fn ready_to_write(&self, id: u32, off: u64, len: usize) -> Res<()> {
+        if self.short.load(Acquire) > 0 {
+            self.numbers().await.map_err(|_| libc::ENOSPC)?;
+        }
         let mut waited = 0;
         let mut left = self.cache.unsent.load(Relaxed);
         while self.cache.full() {
@@ -593,13 +743,12 @@ impl Drive {
             }
         }
         // A block must be here completely before a part of it can change.
-        let want: Vec<(u32, u32, u32)> = {
+        self.bring_all(|| {
             let t = self.tree.read().unwrap();
             let n = t.get(id).ok_or(libc::ENOENT)?;
             let (off, len) = if n.is_large() { (off, len) } else { (0, n.size as usize) };
-            Self::pieces(&t, &n, off, len).into_iter().filter(|x| x.0 != NONE && x.2 > 0).map(|x| (x.0, 0, WHOLE)).collect()
-        };
-        if self.cache.ensure(&want).await { Ok(()) } else { Err(libc::EIO) }
+            Ok(Self::pieces(&t, &n, off, len).into_iter().filter(|x| x.0 != NONE && x.2 > 0).map(|x| (x.0, 0, WHOLE)).collect())
+        }).await
     }
 
     /// Adds a finished small file to the open packed block.
@@ -611,7 +760,7 @@ impl Drive {
             p.seal(lane);
         }
         if p.open[lane].is_none() {
-            let b = self.cache.new_packed();
+            let b = self.cache.new_packed().ok_or(libc::ENOSPC)?;
             if !self.cache.write(b, 0, data).map_err(io_err)? {
                 return Err(libc::EIO);
             }
@@ -628,7 +777,8 @@ impl Drive {
                 n.mtime = now();
             }
         });
-        self.log(&t, &[id]);
+        // When the time stays, the file only goes to another place, with the same content.
+        self.log(&t, &[(id, if keep_time { 0 } else { WROTE })]);
         o.used += data.len() as u32;
         o.files.push(id);
         o.last = self.cache.seconds();
@@ -640,7 +790,7 @@ impl Drive {
             if b.data.is_empty() {
                 let t = self.tree.write().unwrap();
                 t.change(id, |n| (n.first, n.aux, n.size) = (0, 0, 0));
-                self.log(&t, &[id]);
+                self.log(&t, &[(id, WROTE)]);
             } else {
                 self.pack(id, &b.data, false, 0)?;
             }
@@ -679,7 +829,9 @@ impl Drive {
                 self.tree.write().unwrap().change(id, |n| (n.size, n.mtime) = (size, now()));
                 return Ok(true);
             }
-            self.grow_up(&mut bufs, id, size)?;
+            if !self.grow_up(&mut bufs, id, size)? {
+                return Ok(false);
+            }
         }
         let read_directly = self.cache.pinned.lock().unwrap().contains(&n.first) && n.is_large();
         if size == 0 && !read_directly {
@@ -687,7 +839,7 @@ impl Drive {
                 let t = self.tree.write().unwrap();
                 let runs = t.list.drop_runs(n.first);
                 t.change(id, |x| (x.first, x.aux, x.size, x.mtime) = (0, 0, 0, now()));
-                self.log(&t, &[id]);
+                self.log(&t, &[(id, WROTE)]);
                 runs
             };
             self.cache.forget(&all_of(&runs), Some(n.first));
@@ -718,9 +870,11 @@ impl Drive {
             self.cache.file(n.first).and_then(|f| f.set_len(size)).map_err(io_err)?;
         }
         let t = self.tree.write().unwrap();
-        self.make_room(&t, id, size);
+        if !self.make_room(&t, id, size) {
+            return Ok(false);
+        }
         t.change(id, |n| (n.size, n.mtime) = (size, now()));
-        self.log(&t, &[id]);
+        self.log(&t, &[(id, WROTE)]);
         Ok(true)
     }
     pub async fn resize_wait(&self, id: u32, size: u64) -> Res<()> {
@@ -745,7 +899,7 @@ impl Drive {
                 n.mtime = x;
             }
         });
-        self.log(&t, &[id]);
+        self.log(&t, &[(id, SET)]);
         Ok(())
     }
 
@@ -763,9 +917,9 @@ impl Drive {
             if t.lookup(dir, name).is_some() {
                 return Err(libc::EEXIST);
             }
-            let id = t.list.create(Node { mode, parent: dir, mtime: now(), ..Default::default() }, name);
+            let id = t.list.create(Node { mode, parent: dir, mtime: now(), ..Default::default() }, name).ok_or(libc::ENOSPC)?;
             t.change(dir, |n| n.mtime = now());
-            self.log(&t, &[id, dir]);
+            self.log(&t, &[(id, WROTE | MOVED | SET), (dir, 0)]);
             id
         };
         if !content.is_empty() {
@@ -798,9 +952,9 @@ impl Drive {
         if t.lookup(dir, name).is_some() {
             return Err(libc::EEXIST);
         }
-        let e = t.list.create(Node { mode: LINK, parent: dir, first: id, ..Default::default() }, name);
+        let e = t.list.create(Node { mode: LINK, parent: dir, first: id, ..Default::default() }, name).ok_or(libc::ENOSPC)?;
         t.change(dir, |n| n.mtime = now());
-        self.log(&t, &[e, dir]);
+        self.log(&t, &[(e, MOVED), (dir, 0)]);
         Ok(())
     }
     /// Takes a name out of the tree, and with the last name also the file. Returns the file, and a large
@@ -809,14 +963,14 @@ impl Drive {
         let id = t.file(entry);
         if id != entry {
             t.kill(entry);
-            self.log(t, &[entry]);
+            self.log(t, &[(entry, 0)]);
             return (id, None);
         }
         // The file keeps its number, because programs know it by that. So it takes the place of another name.
         if let Some(&other) = t.list.links(id).first() && let Some((n, name)) = t.row(other) {
             t.kill(other);
             t.put_in(id, n.parent, &name);
-            self.log(t, &[other, id]);
+            self.log(t, &[(other, 0), (id, MOVED)]);
             let mut w = self.walks.lock().unwrap();
             if w.0 > 0 {
                 w.1.insert(other, id);
@@ -826,17 +980,16 @@ impl Drive {
         t.detach(id);
         let open = self.opens.lock().unwrap().contains_key(&id);
         let was = if open { None } else { t.kill(id) };
-        self.log(t, &[id]);
+        self.log(t, &[(id, 0)]);
         (id, was)
     }
-    /// The entries of a folder, for reading it part by part. walked() must follow.
-    pub fn walk(&self, dir: u32) -> Res<Vec<u32>> {
-        let t = self.tree.read().unwrap();
-        if !t.is_dir(dir) {
+    /// Before a folder is read part by part. walked() must follow.
+    pub fn walk(&self, dir: u32) -> Res<()> {
+        if !self.tree.read().unwrap().is_dir(dir) {
             return Err(libc::ENOENT);
         }
         self.walks.lock().unwrap().0 += 1;
-        Ok(t.list.kids(dir))
+        Ok(())
     }
     pub fn walked(&self) {
         let mut w = self.walks.lock().unwrap();
@@ -884,7 +1037,7 @@ impl Drive {
             }
             let gone = self.drop_name(&t, id);
             t.change(dir, |n| n.mtime = now());
-            self.log(&t, &[dir]);
+            self.log(&t, &[(dir, 0)]);
             gone
         };
         self.after_drop(id, runs);
@@ -916,7 +1069,7 @@ impl Drive {
                 let old = old.ok_or(libc::ENOENT)?;
                 t.put_in(id, to, new);
                 t.put_in(old, dir, name);
-                self.log(&t, &[old]);
+                self.log(&t, &[(old, MOVED)]);
             } else {
                 if let Some(old) = old {
                     if keep {
@@ -935,7 +1088,7 @@ impl Drive {
             for d in [dir, to] {
                 t.change(d, |n| n.mtime = now());
             }
-            self.log(&t, &[id, dir, to]);
+            self.log(&t, &[(id, MOVED), (dir, 0), (to, 0)]);
         }
         if let Some((id, runs)) = gone {
             self.after_drop(id, runs);
@@ -1064,7 +1217,7 @@ impl Drive {
         self.often.lock().unwrap().remove(&id);
         if t.get(id).is_some_and(|n| n.parent == NONE) {
             let runs = t.kill(id);
-            self.log(&t, &[id]);
+            self.log(&t, &[(id, 0)]);
             drop(t);
             self.after_drop(id, runs);
         }
@@ -1072,9 +1225,9 @@ impl Drive {
     /// Puts new sizes and times of large files in the journal.
     fn log_changed(&self, only: Option<u32>) {
         let mut c = self.changed.lock().unwrap();
-        let ids: Vec<u32> = match only {
-            Some(id) => c.take(&id).into_iter().collect(),
-            None => c.drain().collect(),
+        let ids: Vec<(u32, u8)> = match only {
+            Some(id) => c.take(&id).into_iter().map(|id| (id, WROTE)).collect(),
+            None => c.drain().map(|id| (id, WROTE)).collect(),
         };
         drop(c);
         if !ids.is_empty() {
@@ -1200,6 +1353,10 @@ impl Drive {
     /// Sends what is ready. hurry: do not wait for files to rest. Returns whether anything was sent.
     pub async fn send(self: &Arc<Self>, hurry: bool) -> io::Result<bool> {
         let _one = self.sending.lock().await;
+        self.numbers().await?;
+        if self.with.checked.load(Relaxed) + 86400 < now() / 1_000_000_000 {
+            self.catch_up().await?;
+        }
         // The blocks on their way. One that changes meanwhile waits for its turn: whichever upload arrived last would count.
         let mut going = HashSet::new();
         let mut queue = self.ready_to_send(hurry, &going).await?;
@@ -1212,7 +1369,8 @@ impl Drive {
         again.reset();
         let until = Instant::now() + Duration::from_secs(20);
         loop {
-            while failed.is_none() && jobs.len() < AT_ONCE && !queue.is_empty() {
+            let stop = failed.is_some() || self.with.behind.load(Relaxed);
+            while !stop && jobs.len() < AT_ONCE && !queue.is_empty() {
                 let part: Vec<u32> = queue.drain(..SEGMENT.min(queue.len())).collect();
                 going.extend(&part);
                 let me = self.clone();
@@ -1230,19 +1388,30 @@ impl Drive {
                     }
                     None => break,
                 },
-                _ = again.tick(), if queue.is_empty() && failed.is_none() && Instant::now() < until => match self.ready_to_send(hurry, &going).await {
+                _ = again.tick(), if queue.is_empty() && !stop && Instant::now() < until => match self.ready_to_send(hurry, &going).await {
                     Ok(more) => queue = more,
                     Err(x) => failed = Some(x),
                 }
             }
         }
-        if let Some(x) = failed {
+        if !queue.is_empty() {
             let (packed, rest): (Vec<u32>, Vec<u32>) = queue.into_iter().partition(|&b| self.is_packed(b));
             self.cache.waiting.lock().unwrap().extend(rest);
             self.packs.lock().unwrap().sealed.extend(packed.into_iter().map(|b| (b, vec![])));
+        }
+        if let Some(x) = failed {
             return Err(x);
         }
-        Ok(self.commit(hurry).await? || any)
+        let mut r = self.commit(hurry).await;
+        for _ in 0..5 {
+            if !r.as_ref().is_err_and(|x| x.kind() == ErrorKind::AlreadyExists) {
+                break;
+            }
+            // Another computer was faster. Its changes come first, and then this goes out under a later number.
+            self.catch_up().await?;
+            r = self.commit(hurry).await;
+        }
+        Ok(r? || any)
     }
     /// The blocks that can go now, packed ones first, but none of those on their way.
     async fn ready_to_send(self: &Arc<Self>, hurry: bool, going: &HashSet<u32>) -> io::Result<Vec<u32>> {
@@ -1252,7 +1421,8 @@ impl Drive {
         let mut ready = tokio::task::spawn_blocking(move || me.seal_packs(now, hurry)).await.map_err(Error::other)??;
         let packed = ready.len();
         let (mut left, mut resting) = (vec![], 0);
-        for b in std::mem::take(&mut *self.cache.waiting.lock().unwrap()) {
+        let waiting = std::mem::take(&mut *self.cache.waiting.lock().unwrap());
+        for b in waiting {
             let x = self.cache.at(b);
             if x.dirty.load(Acquire) != DIRTY {
                 continue;
@@ -1400,13 +1570,12 @@ impl Drive {
         if parts.is_empty() {
             return Ok(());
         }
-        let seg = {
-            let mut m = self.marks.lock().unwrap();
-            m.seg += 1;
-            m.seg - 1
-        };
         let size = body.len() as u32;
-        if let Err(x) = self.store.put(&format!("seg/{seg:08}"), body, false).await {
+        let (seg, sent) = match self.segs.take(1) {
+            Some(seg) => (seg, self.store.put(&format!("seg/{seg:08}"), body, false).await),
+            None => (0, Err(Error::other("no number is left for the next upload"))),
+        };
+        if let Err(x) = sent {
             parts.iter().for_each(|&(b, ..)| {
                 self.cache.not_sent(b);
                 if self.is_packed(b) {
@@ -1476,58 +1645,69 @@ impl Drive {
             let since = self.cache.seconds() - self.last_commit.load(Relaxed).min(self.cache.seconds());
             if !hurry && since < 30 {
                 // Going through all of them each time would take long after a million changes. One is enough to know.
-                let one = Some(m.waits_for).filter(|x| m.nodes.contains(x) && unsent(x)).or_else(|| m.nodes.iter().copied().find(unsent));
+                let one = Some(m.waits_for).filter(|x| m.nodes.contains_key(x) && unsent(x)).or_else(|| m.nodes.keys().copied().find(unsent));
                 if let Some(x) = one {
                     m.waits_for = x;
                     return Ok(false);
                 }
             }
-            let held: HashSet<u32> = m.nodes.iter().copied().filter(unsent).collect();
-            nodes = m.nodes.difference(&held).copied().collect::<Vec<_>>();
+            let (held, rest): (Done, Done) = m.nodes.iter().partition(|x| unsent(x.0));
+            nodes = rest.into_iter().collect::<Vec<_>>();
             nodes.sort_unstable(); // the order of the list on the disk
-            if nodes.is_empty() && m.blocks.is_empty() {
+            // A place that was emptied waits for the files that moved out of it. Until their new place is known, the bucket
+            // must not forget the old one.
+            let (stay, blocks): (Vec<u32>, Vec<u32>) = m.blocks.iter().partition(|&&b| !held.is_empty() && t.list.place(b).loc.clen == 0);
+            if nodes.is_empty() && blocks.is_empty() {
                 self.last_commit.store(self.cache.seconds(), Relaxed); // the next look can wait
                 return Ok(false);
             }
             let mut v = vec![];
             (seq, drive) = (m.seq + 1, m.drive);
-            Rec::Count { drive, seq, seg: m.seg, block: self.cache.list.next.load(Acquire) }.put(&mut v);
+            Rec::Count { drive, seq, seg: self.segs.next(), block: self.cache.list.next.load(Acquire) }.put(&mut v);
+            self.sign().put(&mut v);
             m.new_segs.iter().for_each(|&s| Rec::Seg(s, t.list.seg_size(s)).put(&mut v));
-            nodes.iter().for_each(|&id| t.put_node(&mut v, id));
-            m.blocks.iter().for_each(|&b| self.cache.put_place(b, &mut v));
+            // Some blocks of a file that is still being sent are in the bucket already, and count from now on.
+            held.iter().filter(|x| x.1 & WROTE != 0 && t.get(*x.0).is_some_and(|n| n.is_large())).for_each(|x| Rec::Did(*x.0, WROTE).put(&mut v));
+            for &(id, what) in &nodes {
+                // Deleted, but a program here has it open still. For everyone else it is gone.
+                if t.get(id).is_some_and(|n| n.parent == NONE) { Rec::Dead(id).put(&mut v) } else { t.put_change(&mut v, id, what) }
+            }
+            blocks.iter().for_each(|&b| self.cache.put_place(b, &mut v));
             m.nodes = held.clone(); // still to be sent, also when the drive stops while this one is on its way
-            m.going = (nodes.clone(), m.blocks.drain().collect(), m.new_segs.drain().collect());
+            m.blocks = stay.iter().copied().collect();
+            m.going = (nodes.clone(), blocks, m.new_segs.drain().collect());
             self.journal.add(|v| Rec::Cut.put(v));
-            (raw, late) = (v, held);
+            (raw, late) = (v, (held, stay));
         }
-        let r = self.send_log(seq, drive, &raw).await;
+        let r = self.send_log(seq, &raw).await;
         let t = self.tree.read().unwrap();
         let mut m = self.marks.lock().unwrap();
         let going = std::mem::take(&mut m.going);
         if !matches!(r, Ok(true)) {
             // Nothing is lost: it goes back on the list, and the journal has no mark that it arrived.
-            m.nodes.extend(going.0);
+            add(&mut m.nodes, going.0);
             m.blocks.extend(going.1);
             m.new_segs.extend(going.2);
             r?;
             // An earlier try had arrived. It may have had less in it, so all of this goes out once more, under the next number.
             m.seq = seq;
-            self.journal.add(|v| Rec::Count { drive, seq, seg: m.seg, block: self.cache.list.next.load(Acquire) }.put(v));
+            self.journal.add(|v| Rec::Count { drive, seq, seg: self.segs.next(), block: self.cache.list.next.load(Acquire) }.put(v));
             return Ok(true);
         }
-        t.list.changed(FILES, going.0.into_iter());
+        t.list.changed(FILES, going.0.into_iter().map(|x| x.0));
         t.list.changed(PLACES, going.1.into_iter());
         m.seq = seq;
         self.last_commit.store(self.cache.seconds(), Relaxed);
         self.journal.add(|v| {
             Rec::Sent.put(v);
-            Rec::Count { drive, seq, seg: m.seg, block: self.cache.list.next.load(Acquire) }.put(v);
-            late.iter().for_each(|&id| t.put_node(v, id));
+            Rec::Count { drive, seq, seg: self.segs.next(), block: self.cache.list.next.load(Acquire) }.put(v);
+            late.0.iter().for_each(|(&id, &what)| t.put_change(v, id, what));
+            late.1.iter().for_each(|&b| self.cache.put_place(b, v));
         });
         Ok(true)
     }
     /// False when the bucket has an earlier try under this number instead, of which only the reply was lost.
-    async fn send_log(&self, seq: u32, drive: u64, raw: &[u8]) -> io::Result<bool> {
+    async fn send_log(&self, seq: u32, raw: &[u8]) -> io::Result<bool> {
         // The journal must be safe first: the bucket may never know more than this PC.
         tokio::task::block_in_place(|| self.sync())?;
         let mut sum = check(raw).to_le_bytes().to_vec();
@@ -1552,10 +1732,10 @@ impl Drive {
             Err(x) if x.kind() == ErrorKind::AlreadyExists => {
                 // Perhaps an earlier try did arrive and only its reply was lost.
                 let theirs = unseal(&self.store.get(&log_name(seq)).await?)?;
-                if is_ours(&theirs, drive, seq, &tries) {
-                    return Ok(is_ours(&theirs, drive, seq, &sum));
+                if is_ours(&theirs, seq, &tries) {
+                    return Ok(is_ours(&theirs, seq, &sum));
                 }
-                Err(Error::new(ErrorKind::AlreadyExists, "another computer changed this drive; changes here stay on this PC until that is sorted out"))
+                Err(Error::new(ErrorKind::AlreadyExists, "another computer changed this drive"))
             }
             r => r.map(|_| true),
         }
@@ -1580,7 +1760,8 @@ impl Drive {
         if (logs >= self.limits.logs || rested && logs > 0) && !self.write_listing(seq, edits).await? {
             return Ok(()); // changed in between
         }
-        if logs >= self.limits.logs || rested || self.messy.load(Relaxed) {
+        let look_again = !self.with.dying.lock().unwrap().is_empty() && self.cache.seconds() >= self.with.look_again.load(Relaxed);
+        if logs >= self.limits.logs || rested || look_again || self.messy.load(Relaxed) {
             self.clean().await?;
             self.tidied.store(seq + 1, Relaxed);
         }
@@ -1589,6 +1770,16 @@ impl Drive {
     /// Sends the parts of the listing that changed, and then the object that names all parts.
     async fn write_listing(self: &Arc<Self>, seq: u32, edits: u64) -> io::Result<bool> {
         let list = &self.cache.list;
+        let before = Index::read(&self.store).await?;
+        if before.seq > list.index_seq() {
+            // Another computer did this. When it knows more than this one, that comes first.
+            if before.seq <= seq {
+                list.adopt(before.seq, &before.parts);
+            }
+            return Ok(false);
+        }
+        // Logs stay until everyone has read them.
+        let upto = self.others().await?.map_or(seq, |x| x.min(seq));
         let ranges = list.changed_parts();
         let mut new: Vec<(u32, u32, u64, u32)> = vec![];
         let mut failed = None;
@@ -1616,21 +1807,27 @@ impl Drive {
         let raw = {
             let m = self.marks.lock().unwrap();
             let mut v = vec![];
-            Rec::Count { drive: m.drive, seq, seg: m.seg, block: list.next.load(Acquire) }.put(&mut v);
+            Rec::Count { drive: m.drive, seq, seg: self.segs.next(), block: list.next.load(Acquire) }.put(&mut v);
+            self.sign().put(&mut v);
+            Rec::Upto(upto as u64 + 1).put(&mut v);
             list.segs().iter().for_each(|&(s, n)| Rec::Seg(s, n).put(&mut v));
             all.extend(&new);
             all.iter().for_each(|&(kind, lo, name, n)| Rec::Part { kind, lo, name, n }.put(&mut v));
             v
         };
-        let same = failed.is_none() && self.quiet() == Some(edits);
-        if same && let Err(x) = self.store.put("index", seal(&raw)?, false).await {
-            return Err(x); // it may have arrived all the same, so the new parts stay
+        let mut same = failed.is_none() && self.quiet() == Some(edits);
+        if same && let Err(x) = self.store.replace("index", seal(&raw)?, &before.tag).await {
+            if x.kind() != ErrorKind::AlreadyExists {
+                return Err(x); // it may have arrived all the same, so the new parts stay
+            }
+            // Another computer was faster, or this is what an earlier try left there.
+            same = Index::read(&self.store).await?.raw == raw;
         }
         if !same {
             self.delete(new.iter().filter(|p| p.2 != 0).map(|p| part_name(p.2)).collect()).await?;
             return failed.map_or(Ok(false), Err);
         }
-        let logs = list.index_seq() + 1..=seq;
+        let logs = before.logs..=upto;
         list.set_parts(&ranges, &new);
         list.set_index_seq(seq);
         // The list must know the new parts for good before the old ones go.
@@ -1650,8 +1847,22 @@ impl Drive {
     /// Finds what in the bucket is not in use any more. Deletes objects without any live content, and has
     /// some of those with little of it sent once more, so that they can go next time.
     async fn clean(self: &Arc<Self>) -> io::Result<()> {
+        // Only the computer that a number belongs to can say that nobody uses it. For one that is gone, another does it.
+        let others = self.others().await?;
+        let seq = self.marks.lock().unwrap().seq;
+        if others.is_some() && self.store.exists(&log_name(seq + 1)).await? {
+            return Ok(()); // it can have something in it that is in use again
+        }
         let me = self.clone();
-        let s = tokio::task::spawn_blocking(move || me.survey()).await.map_err(Error::other)?;
+        let mut s = tokio::task::spawn_blocking(move || me.survey(others.is_none())).await.map_err(Error::other)?;
+        {
+            // And as long as somebody can have a change that was made before they heard of it, the content stays.
+            let mut dying = self.with.dying.lock().unwrap();
+            let dead: HashSet<u32> = s.dead.iter().copied().collect();
+            dying.retain(|x, _| dead.contains(x));
+            s.dead.retain(|&x| *dying.entry(x).or_insert(seq) <= others.unwrap_or(seq));
+            self.with.look_again.store(self.cache.seconds() + self.limits.note as u32 * 3, Relaxed);
+        }
         s.idle.chunks(256).for_each(|part| self.empty(part));
         // What is dead stays dead, but the bucket must know of everything that made it so. Then it never
         // names an object that is gone.
@@ -1662,6 +1873,7 @@ impl Drive {
         for part in s.dead.chunks(256) {
             self.delete(part.iter().map(|s| format!("seg/{s:08}")).collect()).await?;
             part.iter().for_each(|&s| self.cache.list.apply(&Rec::Seg(s, 0)));
+            part.iter().for_each(|s| _ = self.with.dying.lock().unwrap().remove(s));
             self.marks.lock().unwrap().new_segs.extend(part);
             self.journal.add(|v| part.iter().for_each(|&s| Rec::Seg(s, 0).put(v)));
         }
@@ -1678,9 +1890,11 @@ impl Drive {
         }
         Ok(())
     }
-    fn survey(&self) -> Survey {
+    /// alone: nobody else uses this drive any more.
+    fn survey(&self, alone: bool) -> Survey {
         let list = &self.cache.list;
-        let (next, segs_before) = (list.next.load(Acquire), self.marks.lock().unwrap().seg);
+        // What gets a number from here on is not in the way of this.
+        let (next, segs_before) = (list.blocks.next(), self.segs.next());
         let filling: HashSet<u32> = {
             let p = self.packs.lock().unwrap();
             p.open.iter().flatten().map(|o| o.b).chain(p.sealed.iter().map(|x| x.0)).collect()
@@ -1703,12 +1917,12 @@ impl Drive {
         };
         let mut live: HashMap<u32, u32> = HashMap::new();
         files(&mut |_, n| *live.entry(n.first).or_default() += n.size as u32);
-        let mut segs: HashMap<u32, (u64, u64, u32)> = list.segs().into_iter().filter(|s| s.0 < segs_before).map(|(s, n)| (s, (n as u64, 0, 0))).collect();
+        let mut segs: HashMap<u32, (u64, u64, u32)> = list.segs().into_iter().filter(|s| if self.segs.mine(s.0) { s.0 < segs_before } else { alone }).map(|(s, n)| (s, (n as u64, 0, 0))).collect();
         let mut idle = vec![];
         blocks(&mut |b, l, large| {
             let n = live.get(&b).copied().unwrap_or(0) as u64;
             if !large && n == 0 {
-                if b < next && !filling.contains(&b) && self.cache.at(b).dirty.load(Acquire) == CLEAN {
+                if (if list.blocks.mine(b) { b < next } else { alone }) && !filling.contains(&b) && self.cache.at(b).dirty.load(Acquire) == CLEAN {
                     idle.push(b);
                 }
             } else if l.clen > 0 && let Some(s) = segs.get_mut(&l.seg) {
@@ -1764,7 +1978,8 @@ struct Survey {
 }
 
 /// Reads the whole listing from the bucket. Returns which drive it is, and the last log, next object and next block number.
-async fn load(store: &Arc<Store>, list: &Arc<List>, touched: &mut (HashSet<u32>, HashSet<u32>)) -> io::Result<(u64, u32, u32, u32)> {
+async fn load(store: &Arc<Store>, list: &Arc<List>, touched: &mut (HashSet<u32>, HashSet<u32>)) -> io::Result<(u64, u32, u32, u32, bool)> {
+    let mut made = false;
     let raw = match store.get("index").await {
         Ok(x) => unseal(&x)?,
         Err(x) if x.kind() == ErrorKind::NotFound => {
@@ -1773,6 +1988,7 @@ async fn load(store: &Arc<Store>, list: &Arc<List>, touched: &mut (HashSet<u32>,
             let mut v = vec![];
             Rec::Count { drive: u64::from_le_bytes(seed), seq: 0, seg: 0, block: 0 }.put(&mut v);
             store.put("index", seal(&v)?, true).await?;
+            made = true;
             eprintln!("made a new, empty drive in this bucket");
             v
         }
@@ -1784,6 +2000,7 @@ async fn load(store: &Arc<Store>, list: &Arc<List>, touched: &mut (HashSet<u32>,
         match r {
             Rec::Node { id, .. } | Rec::Dead(id) if log => { touched.0.insert(id); }
             Rec::Run(_, r) => c.3 = c.3.max(r.b0 + r.count),
+            Rec::Seg(s, _) => c.2 = c.2.max(s + 1),
             Rec::Loc(b, _) => {
                 c.3 = c.3.max(b + 1);
                 if log { touched.1.insert(b); }
@@ -1799,7 +2016,11 @@ async fn load(store: &Arc<Store>, list: &Arc<List>, touched: &mut (HashSet<u32>,
     Rec::each(&raw, |r| if let Rec::Part { name, .. } = r && name != 0 { named.push(name) })?;
     let mut all = futures_util::stream::iter(named).map(|p| async move { store.get(&part_name(p)).await }).buffer_unordered(16);
     while let Some(x) = all.next().await {
-        take(&unseal(&x?)?, false)?;
+        let x = match x {
+            Err(x) if x.kind() == ErrorKind::NotFound && seq_of(&unseal(&store.get("index").await?)?)? > n => return Err(Error::new(ErrorKind::Interrupted, x)),
+            r => r?,
+        };
+        take(&unseal(&x)?, false)?;
     }
     'logs: loop {
         let got: Vec<_> = futures_util::stream::iter(n + 1..=n + 16).map(|k| async move { store.get(&log_name(k)).await }).buffered(16).collect().await;
@@ -1812,7 +2033,7 @@ async fn load(store: &Arc<Store>, list: &Arc<List>, touched: &mut (HashSet<u32>,
             n += 1;
         }
     }
-    Ok(c)
+    Ok((c.0, c.1, c.2, c.3, made))
 }
 
 /// Whether a block belongs to a large file.
@@ -1834,7 +2055,7 @@ fn seq_of(raw: &[u8]) -> io::Result<u32> {
     Ok(n)
 }
 /// Whether a log object is one that this PC was sending.
-fn is_ours(raw: &[u8], _drive: u64, seq: u32, tries: &[u8]) -> bool {
+fn is_ours(raw: &[u8], seq: u32, tries: &[u8]) -> bool {
     let sum = check(raw).to_le_bytes();
     tries.chunks_exact(12).any(|c| c[..8] == sum && c[8..] == seq.to_le_bytes())
 }

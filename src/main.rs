@@ -4,13 +4,14 @@ mod journal;
 mod list;
 mod lock;
 mod os;
+mod own;
 mod pack;
 mod store;
 mod tree;
 mod weight;
 
 use lock::Mutex;
-use drive::Drive;
+use drive::{Drive, Tell};
 use fuser::*;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -38,6 +39,9 @@ struct Opened {
     first: u32,
     backing: Option<Arc<BackingId>>,
 }
+
+/// The entries of an open folder, and how often changes of other computers had been fitted in when it was read.
+type Listing = std::sync::Mutex<Option<(Vec<u32>, u64)>>;
 
 struct Attic {
     d: Arc<Drive>,
@@ -140,8 +144,24 @@ impl Attic {
             perm: n.mode & 0o7777, uid, gid, rdev: 0, blksize: 1 << 17, flags: 0,
         }
     }
+    /// The entries of an open folder as they were when the reading began, so that deleting files on the way skips nothing.
+    /// Not as they were at the open: the kernel keeps a listing, and takes it for one from the start of the reading.
+    fn listing<'a>(&self, l: &'a mut Option<(Vec<u32>, u64)>, t: &Tree, dir: u32, offset: u64) -> &'a [u32] {
+        if offset == 0 || l.is_none() {
+            #[cfg_attr(target_os = "linux", expect(unused_mut))]
+            let mut kids = t.list.kids(dir);
+            #[cfg(target_os = "macos")]
+            kids.sort_unstable(); // see readdir
+            *l = Some((kids, self.d.with.merges.load(Relaxed)));
+        }
+        &l.as_ref().unwrap().0
+    }
+    fn generation(&self, i: u32, n: &Node) -> Generation {
+        Generation(if n.is_dir() { self.d.with.again.lock().unwrap().get(&i).copied().unwrap_or(0) } else { 0 })
+    }
     fn found(&self, t: &Tree, i: u32) -> (FileAttr, Generation) {
-        (self.attr(i, &t.get(i).unwrap_or_default()), Generation(0))
+        let n = t.get(i).unwrap_or_default();
+        (self.attr(i, &n), self.generation(i, &n))
     }
     fn entry(&self, r: Result<u32, i32>, reply: ReplyEntry) {
         match r {
@@ -280,6 +300,7 @@ impl Filesystem for Attic {
         });
     }
     fn mknod(&self, _r: &Request, parent: INodeNo, name: &OsStr, kind: FileType, mode: Mode, umask: Mode, _rdev: u32, _o: Owner, _s: &[SecurityContext<'_>], reply: ReplyEntry) {
+        self.d.enough(&self.rt);
         let kind = match kind {
             FileType::RegularFile => libc::S_IFREG,
             FileType::NamedPipe => libc::S_IFIFO,
@@ -289,12 +310,15 @@ impl Filesystem for Attic {
         self.entry(self.d.make(id(parent), &self.name(parent, name), kind as u16 | mode.bits() & !umask.bits() & 0o7777, &[]), reply);
     }
     fn mkdir(&self, _r: &Request, parent: INodeNo, name: &OsStr, mode: Mode, umask: Mode, _o: Owner, _s: &[SecurityContext<'_>], reply: ReplyEntry) {
+        self.d.enough(&self.rt);
         self.entry(self.d.make(id(parent), &self.name(parent, name), libc::S_IFDIR as u16 | mode.bits() & !umask.bits() & 0o7777, &[]), reply);
     }
     fn symlink(&self, _r: &Request, parent: INodeNo, name: &OsStr, target: &Path, _o: Owner, _s: &[SecurityContext<'_>], reply: ReplyEntry) {
+        self.d.enough(&self.rt);
         self.entry(self.d.make(id(parent), &self.name(parent, name), libc::S_IFLNK as u16 | 0o777, target.as_os_str().as_bytes()), reply);
     }
     fn link(&self, _r: &Request, ino: INodeNo, to: INodeNo, new: &OsStr, reply: ReplyEntry) {
+        self.d.enough(&self.rt);
         self.entry(self.d.link(id(ino), id(to), &self.name(to, new)).map(|_| id(ino)), reply);
     }
     fn unlink(&self, _r: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
@@ -315,27 +339,27 @@ impl Filesystem for Attic {
         Self::empty(self.d.rename(id(parent), &self.name(parent, name), id(to), &self.name(to, new), keep, swap), reply);
     }
     fn opendir(&self, _r: &Request, ino: INodeNo, _f: OpenFlags, reply: ReplyOpen) {
-        // The listing as it is now, so that deleting files while going through a folder skips nothing.
         match self.d.walk(id(ino)) {
-            #[cfg_attr(target_os = "linux", expect(unused_mut))]
-            Ok(mut kids) => {
-                #[cfg(target_os = "macos")]
-                kids.sort_unstable(); // see readdir
-                reply.opened(FileHandle(Box::into_raw(Box::new(kids)) as u64), FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE)
-            }
+            Ok(()) => reply.opened(FileHandle(Box::into_raw(Box::new(Listing::default())) as u64), FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE),
             Err(x) => reply.error(no(x)),
         }
     }
-    fn releasedir(&self, _r: &Request, _i: INodeNo, fh: FileHandle, _f: OpenFlags, reply: ReplyEmpty) {
+    fn releasedir(&self, _r: &Request, ino: INodeNo, fh: FileHandle, _f: OpenFlags, reply: ReplyEmpty) {
         // Made by into_raw in opendir, and released exactly once.
-        drop(unsafe { Box::from_raw(fh.0 as *mut Vec<u32>) });
+        let l = unsafe { Box::from_raw(fh.0 as *mut Listing) };
         self.d.walked();
+        if l.into_inner().unwrap().is_some_and(|(_, merges)| merges != self.d.with.merges.load(Relaxed)) {
+            // The kernel may have kept this listing after it was told to forget the folder.
+            let d = self.d.clone();
+            self.rt.spawn_blocking(move || if let Some(f) = d.with.kernel.get() { f(&Tell::File(id(ino))) });
+        }
         reply.ok();
     }
     fn readdirplus(&self, _r: &Request, ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectoryPlus) {
         let i = id(ino);
-        let kids = unsafe { &*(fh.0 as *const Vec<u32>) };
         let t = self.d.tree.read().unwrap();
+        let mut l = unsafe { &*(fh.0 as *const Listing) }.lock().unwrap();
+        let kids = self.listing(&mut l, &t, i, offset);
         for k in offset..kids.len() as u64 + 2 {
             let (id, n, name) = match k {
                 0 => (i, t.get(i).unwrap_or_default(), b".".to_vec()),
@@ -348,15 +372,17 @@ impl Filesystem for Attic {
                     None => continue, // gone since the folder was opened
                 }
             };
-            if reply.add(k + 1, OsStr::from_bytes(&name), &FOREVER, &self.attr(id, &n), Generation(0)) {
+            if reply.add(k + 1, OsStr::from_bytes(&name), &FOREVER, &self.attr(id, &n), self.generation(id, &n)) {
                 break;
             }
         }
+        drop(l); // before the reply: the program may close the folder right after it, and that frees the listing
         reply.ok();
     }
     fn readdir(&self, _r: &Request, ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
-        let kids = unsafe { &*(fh.0 as *const Vec<u32>) };
         let t = self.d.tree.read().unwrap();
+        let mut l = unsafe { &*(fh.0 as *const Listing) }.lock().unwrap();
+        let kids = self.listing(&mut l, &t, id(ino), offset);
         // macOS may read on through another opendir, so there a place in the listing is an entry's number, which means the same in each.
         let mac = cfg!(target_os = "macos");
         let from = if mac { kids.partition_point(|&e| (e as u64) < offset) as u64 } else { offset };
@@ -366,9 +392,11 @@ impl Filesystem for Attic {
                 break;
             }
         }
+        drop(l); // before the reply: the program may close the folder right after it, and that frees the listing
         reply.ok();
     }
     fn create(&self, _r: &Request, parent: INodeNo, name: &OsStr, mode: Mode, umask: Mode, _f: OpenFlags, _k: bool, _o: Owner, _s: &[SecurityContext<'_>], reply: ReplyCreate) {
+        self.d.enough(&self.rt);
         let r = self.d.make(id(parent), &self.name(parent, name), libc::S_IFREG as u16 | mode.bits() & !umask.bits() & 0o7777, &[]).and_then(|i| self.d.opened(i).map(|_| i));
         match r {
             Ok(i) => {
@@ -655,6 +683,36 @@ fn main() -> io::Result<()> {
                     tokio::time::sleep(Duration::from_secs(45)).await;
                 }
             });
+            let claimer = d.clone();
+            rt.spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if claimer.numbers().await.is_err() {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                }
+            });
+            let follower = d.clone();
+            rt.spawn(async move {
+                let mut said = String::new();
+                loop {
+                    let wait = match follower.follow().await {
+                        Ok(n) => {
+                            said.clear();
+                            n
+                        }
+                        Err(x) => {
+                            // Without a connection it would say the same again and again.
+                            if said != x.to_string() {
+                                said = x.to_string();
+                                eprintln!("cannot look for changes of other computers: {said}");
+                            }
+                            30
+                        }
+                    };
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                }
+            });
             let sender = d.clone();
             rt.spawn(async move {
                 let mut wait = 1;
@@ -738,9 +796,18 @@ fn main() -> io::Result<()> {
             MOUNTED.lock().unwrap().replace(s.unmount_callable());
             #[cfg(target_os = "linux")]
             let _ = &mut s;
+            let kernel = s.notifier();
+            let _ = d.with.kernel.set(Box::new(move |what| {
+                // It answers with an error when it knows nothing of this, which is fine.
+                let _ = match what {
+                    Tell::Name(dir, name) => kernel.inval_entry(INodeNo(*dir as u64 + 1), OsStr::from_bytes(name)),
+                    Tell::File(id) => kernel.inval_inode(INodeNo(*id as u64 + 1), 0, 0),
+                };
+            }));
             s.run()?;
             // Let an upload under way finish, but do not hold up a shutdown for it.
             let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), d.sending.lock()).await.map(|_| ()) });
+            let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(3), d.note(true)).await });
             d.stop()?;
             eprintln!("stopped: {} uploads ({} sent twice), {} requests ({} asked twice), {} KB down, {} reads waited, {} pieces and {} blocks fetched, {} of them never used; {}",
                 store.puts.load(Relaxed), store.puts_again.load(Relaxed), store.gets.load(Relaxed), store.again.load(Relaxed), store.bytes.load(Relaxed) >> 10, d.cache.stalls.load(Relaxed), d.cache.pieces.load(Relaxed), d.cache.fetched.load(Relaxed), d.cache.unused(), d.status("end").replace('\n', ", "));
