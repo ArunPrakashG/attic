@@ -439,8 +439,8 @@ impl Cache {
                 ((from / BLOCK) as u32..to.div_ceil(BLOCK) as u32).filter(|&b| !self.present(b)).for_each(|b| punch(&self.small, b as u64 * BLOCK, BLOCK));
             }
         }
-        for f in fs::read_dir(self.dir.join("f"))? {
-            let f = f?;
+        // All names first: renew() makes new files in this folder, and those would turn up on the way and be gone again.
+        for f in fs::read_dir(self.dir.join("f"))?.collect::<io::Result<Vec<_>>>()? {
             let first: u32 = f.file_name().to_str().and_then(|s| s.parse().ok()).unwrap_or(NONE);
             let runs = self.list.runs(first);
             if runs.is_empty() {

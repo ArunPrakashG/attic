@@ -5,6 +5,7 @@ W, ROUNDS, STEPS, SEED = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sy
 BIN = os.environ["ATTIC_BIN"]
 SIZES = [0, 5, 3000, 60_000, 400_000, 1_048_576, 3_300_000]
 NAMES = ["one", "two"]
+LONG = 180 if "NORMAL" in os.environ else 60  # with the everyday limits a computer that was alone looks only once a minute
 bad = []
 
 
@@ -171,12 +172,12 @@ def same(cs, when):
         try:
             a, b = view(cs[0].root), view(cs[1].root)
         except FileNotFoundError as x:
-            if time.time() - t > 60:
+            if time.time() - t > LONG:
                 fail(f"{when}: a file is listed but not there: {x}")
             continue  # a change from the other one arrived during the look
         if a == b:
             return a, time.time() - t
-        if time.time() - t > 60:
+        if time.time() - t > LONG:
             diff = [(k, a.get(k), b.get(k)) for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)]
             fail(f"{when}: {len(diff)} of {len(a)} differ: {diff[:6]}\n{said}\n{bad[-3:]}")
 
@@ -191,7 +192,7 @@ for by in cs[::-1]:
     # A folder that changes after a program opened it and before the program reads it.
     late = os.scandir(cs[0].root)
     open(f"{by.root}/late-{by.name}", "w").close()
-    for _ in range(100):
+    for _ in range(LONG * 5):
         if os.path.exists(f"{cs[0].root}/late-{by.name}"):
             break
         by.sync()

@@ -300,6 +300,7 @@ impl Filesystem for Attic {
         });
     }
     fn mknod(&self, _r: &Request, parent: INodeNo, name: &OsStr, kind: FileType, mode: Mode, umask: Mode, _rdev: u32, _o: Owner, _s: &[SecurityContext<'_>], reply: ReplyEntry) {
+        self.d.enough(&self.rt);
         let kind = match kind {
             FileType::RegularFile => libc::S_IFREG,
             FileType::NamedPipe => libc::S_IFIFO,
@@ -309,12 +310,15 @@ impl Filesystem for Attic {
         self.entry(self.d.make(id(parent), &self.name(parent, name), kind as u16 | mode.bits() & !umask.bits() & 0o7777, &[]), reply);
     }
     fn mkdir(&self, _r: &Request, parent: INodeNo, name: &OsStr, mode: Mode, umask: Mode, _o: Owner, _s: &[SecurityContext<'_>], reply: ReplyEntry) {
+        self.d.enough(&self.rt);
         self.entry(self.d.make(id(parent), &self.name(parent, name), libc::S_IFDIR as u16 | mode.bits() & !umask.bits() & 0o7777, &[]), reply);
     }
     fn symlink(&self, _r: &Request, parent: INodeNo, name: &OsStr, target: &Path, _o: Owner, _s: &[SecurityContext<'_>], reply: ReplyEntry) {
+        self.d.enough(&self.rt);
         self.entry(self.d.make(id(parent), &self.name(parent, name), libc::S_IFLNK as u16 | 0o777, target.as_os_str().as_bytes()), reply);
     }
     fn link(&self, _r: &Request, ino: INodeNo, to: INodeNo, new: &OsStr, reply: ReplyEntry) {
+        self.d.enough(&self.rt);
         self.entry(self.d.link(id(ino), id(to), &self.name(to, new)).map(|_| id(ino)), reply);
     }
     fn unlink(&self, _r: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
@@ -392,6 +396,7 @@ impl Filesystem for Attic {
         reply.ok();
     }
     fn create(&self, _r: &Request, parent: INodeNo, name: &OsStr, mode: Mode, umask: Mode, _f: OpenFlags, _k: bool, _o: Owner, _s: &[SecurityContext<'_>], reply: ReplyCreate) {
+        self.d.enough(&self.rt);
         let r = self.d.make(id(parent), &self.name(parent, name), libc::S_IFREG as u16 | mode.bits() & !umask.bits() & 0o7777, &[]).and_then(|i| self.d.opened(i).map(|_| i));
         match r {
             Ok(i) => {

@@ -100,7 +100,7 @@ Next come encryption before upload and a Mac version that is ready for real file
 
 Install Attic on each of them with the same bucket. Each has its own cache and can work offline.
 
-- A change shows on the others DELAY.
+- A change shows on the others about five seconds after it was made, plus the time its upload takes. When nobody has worked on a computer for five minutes it looks every 30 seconds, and the first change after a new computer joins can take a minute.
 - When two computers changed the same file before they heard of each other, the file keeps the version that was sent first. The other one stays beside it, as `report (from laptop, 2026-12-31).txt`.
 - A file that one computer deleted and another one changed stays.
 - There are no locks between computers. Don't keep a database or a virtual machine open on two of them at the same time.

@@ -436,6 +436,12 @@ impl Drive {
         self.short.try_update(AcqRel, Acquire, |n| (n <= list.blocks.left()).then_some(0)).ok();
         Ok(())
     }
+    /// Waits for new numbers when a program makes files faster than they are claimed.
+    pub fn enough(&self, rt: &tokio::runtime::Handle) {
+        if self.cache.list.ids.left() < 64 {
+            let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(20), self.numbers()).await });
+        }
+    }
     /// Says who wrote something in the bucket. Versions that know nothing of claims stop at it.
     fn sign(&self) -> Rec<'static> {
         Rec::Own(Own { who: self.who, of: [[0; 2]; 3] })
