@@ -440,8 +440,14 @@ impl Cache {
             }
         }
         // All names first: renew() makes new files in this folder, and those would turn up on the way and be gone again.
-        for f in fs::read_dir(self.dir.join("f"))?.collect::<io::Result<Vec<_>>>()? {
-            let first: u32 = f.file_name().to_str().and_then(|s| s.parse().ok()).unwrap_or(NONE);
+        // What a crash left of one goes before that, because the next one gets the same name.
+        let number = |f: &fs::DirEntry| f.file_name().to_str().and_then(|s| s.parse::<u32>().ok());
+        let (files, rest): (Vec<_>, Vec<_>) = fs::read_dir(self.dir.join("f"))?.collect::<io::Result<Vec<_>>>()?.into_iter().partition(|f| number(f).is_some());
+        for f in rest {
+            fs::remove_file(f.path())?;
+        }
+        for f in files {
+            let first = number(&f).unwrap_or(NONE);
             let runs = self.list.runs(first);
             if runs.is_empty() {
                 fs::remove_file(f.path())?;

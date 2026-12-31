@@ -47,6 +47,8 @@ class Computer:
         subprocess.run(["sudo", "pkill", "-9", "-f", f"^{BIN} mount .* {self.root} "])
         self.p.wait()
         subprocess.run(["sudo", "umount", "-l", self.root])
+        # As if it had been making new files in the place of these when it was killed.
+        subprocess.run(["sudo", "sh", "-c", f'cd {self.cache}/f && for f in *; do [ -e "$f" ] && echo half > "$f.new"; done; true'])
 
     def sync(self):
         return subprocess.run(["sudo", "timeout", "60", BIN, "sync", self.cache], capture_output=True, text=True).stdout
