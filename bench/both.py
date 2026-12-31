@@ -57,7 +57,12 @@ class Computer:
 def view(root):
     """path -> type, mode, time, which names are one file, and the content"""
     out, same, seen = {}, {}, {}
-    for d, ds, fs in os.walk(root, onerror=lambda x: bad.append(str(x))):
+    def trouble(x):
+        if isinstance(x, FileNotFoundError):
+            raise x  # see same()
+        bad.append(str(x))
+
+    for d, ds, fs in os.walk(root, onerror=trouble):
         ds.sort()
         for n in ds + sorted(fs):
             p = os.path.join(d, n)
@@ -66,6 +71,8 @@ def view(root):
             if s.st_size and not stat.S_ISDIR(s.st_mode):
                 try:
                     os.readlink(p) if stat.S_ISLNK(s.st_mode) else open(p, "rb").read()
+                except FileNotFoundError:
+                    raise
                 except OSError as x:
                     fail(f"{time.strftime('%T')} cannot read {p}, #{s.st_ino - 1}, {s.st_size} bytes: {x}")
             if stat.S_ISLNK(s.st_mode):
