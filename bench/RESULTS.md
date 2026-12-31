@@ -1,3 +1,20 @@
+# Building with the cache on an SSD, 31 December 2026
+
+`bench/rebuild.sh` with the same large game in Rust, 4 build jobs. The cache and the plain folder were on the same NVMe SSD, the test server on a hard disk behind an imitated line of 158 Mbps down and 278 Mbps up. The build makes 3.3 GB of files, all of which fit into the 5 GB cache.
+
+| | Attic | Plain folder on the SSD |
+|---|---|---|
+| First build, little else running | 62 s | 54 s |
+| First build, all runs | 62 to 94 s (5 runs) | 54 to 64 s (5 runs) |
+| Nothing to do | 0.3 to 0.9 s | 0.3 to 0.4 s |
+| Small edit | 4.1 to 13.7 s, median 4.3 s (6) | 3.7 to 6.3 s, median 5.2 s (6) |
+
+Other programs were using the PC. From the third round on, the test also counted their work: Attic's slower runs of 73 and 83 s had two to four times as much of it beside them as the run of 62 s.
+
+Tried and not taken, one run each: compressing at level 1 instead of 6 (63 s), and sending next to nothing before the build is done (59 s). Compressing is about 80% of the 50 s of processor time that Attic needs for such a build, but this PC had cores to spare. With compression at a low priority it took 91 s, while other programs did about three times as much as in the run of 62 s, so that says nothing.
+
+Not measured: a build folder larger than the cache.
+
 # Building all day, 30 December 2026
 
 `bench/rebuild.sh`: a large game in Rust is cloned onto the drive, built, built again without a change, and built after each of six small edits. The cache and the test server were on the same hard disk, behind an imitated line of 158 Mbps down and 278 Mbps up. Other programs were running, so the times are rough. The amounts sent are exact.
