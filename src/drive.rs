@@ -67,7 +67,7 @@ impl Packs {
 }
 
 /// A file's path, with zeros between the names, so that sorting follows the folders.
-fn path_of(t: &Tree, id: u32, dirs: &mut HashMap<u32, Vec<u8>>) -> Vec<u8> {
+pub fn path_of(t: &Tree, id: u32, dirs: &mut HashMap<u32, Vec<u8>>) -> Vec<u8> {
     let Some((n, name)) = t.row(id) else { return vec![] };
     let up = n.parent;
     let mut p = if up == ROOT || up == NONE { vec![] } else if let Some(p) = dirs.get(&up) { p.clone() } else {
@@ -578,6 +578,13 @@ impl Drive {
             done += l;
         }
         Ok(Some(buf))
+    }
+    /// Whether all of a file is on this PC.
+    #[cfg(target_os = "linux")]
+    pub fn here(&self, id: u32) -> bool {
+        let _g = self.cache.guard.read().unwrap();
+        let t = self.tree.read().unwrap();
+        t.get(id).is_some_and(|n| n.size == 0 || Self::pieces(&t, &n, 0, n.size as usize).iter().all(|&(b, at, l)| b == NONE || self.cache.has(b, at, at + l as u32)))
     }
     /// Fetches a stretch of a file.
     pub async fn bring(&self, id: u32, off: u64, len: usize) -> Res<()> {
@@ -1495,7 +1502,7 @@ impl Drive {
         Ok(ready)
     }
     /// Whether a large file is in a folder that a program marked with CACHEDIR.TAG (https://bford.info/cachedir/).
-    fn can_be_made_again(&self, first: u32, now: u32) -> bool {
+    pub fn can_be_made_again(&self, first: u32, now: u32) -> bool {
         let mut known = self.made.lock().unwrap();
         if known.0 + 30 < now {
             *known = (now, HashMap::new(), HashMap::new());

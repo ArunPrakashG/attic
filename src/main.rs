@@ -7,6 +7,8 @@ mod lock;
 mod os;
 mod own;
 mod pack;
+#[cfg(target_os = "linux")]
+mod preview;
 mod store;
 mod tree;
 mod weight;
@@ -52,6 +54,8 @@ struct Attic {
     direct_ok: bool,
     /// Open files, and whether the kernel reads them directly from the cache.
     opened: Mutex<HashMap<u32, Opened>>,
+    #[cfg(target_os = "linux")]
+    previews: Option<Arc<preview::Previews>>,
 }
 
 fn id(ino: INodeNo) -> u32 {
@@ -355,13 +359,31 @@ impl Filesystem for Attic {
             return reply.error(Errno::EINVAL);
         }
         let (keep, swap) = (flags.contains(keep), flags.contains(swap));
-        Self::empty(self.d.rename(id(parent), &self.name(parent, name), id(to), &self.name(to, new), keep, swap), reply);
-    }
-    fn opendir(&self, _r: &Request, ino: INodeNo, _f: OpenFlags, reply: ReplyOpen) {
-        match self.d.walk(id(ino)) {
-            Ok(()) => reply.opened(FileHandle(Box::into_raw(Box::new(Listing::default())) as u64), FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE),
-            Err(x) => reply.error(no(x)),
+        let r = self.d.rename(id(parent), &self.name(parent, name), id(to), &self.name(to, new), keep, swap);
+        #[cfg(target_os = "linux")]
+        if r.is_ok() && let Some(p) = &self.previews {
+            // Downloads get their real name at the end.
+            let i = { let t = self.d.tree.read().unwrap(); t.lookup(id(to), new.as_bytes()).map(|e| t.file(e)) };
+            i.into_iter().for_each(|i| p.look(i));
         }
+        Self::empty(r, reply);
+    }
+    fn opendir(&self, r: &Request, ino: INodeNo, _f: OpenFlags, reply: ReplyOpen) {
+        if let Err(x) = self.d.walk(id(ino)) {
+            return reply.error(no(x));
+        }
+        let ok = move || reply.opened(FileHandle(Box::into_raw(Box::new(Listing::default())) as u64), FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE);
+        #[cfg(target_os = "linux")]
+        if let Some(p) = self.previews.clone().filter(|p| p.wanted(r.pid())) {
+            self.rt.spawn_blocking(move || {
+                p.show(id(ino));
+                ok();
+            });
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let _ = r;
+        ok();
     }
     fn releasedir(&self, _r: &Request, ino: INodeNo, fh: FileHandle, _f: OpenFlags, reply: ReplyEmpty) {
         // Made by into_raw in opendir, and released exactly once.
@@ -469,6 +491,10 @@ impl Filesystem for Attic {
         }
         self.d.closed(i);
         reply.ok();
+        #[cfg(target_os = "linux")]
+        if let Some(p) = &self.previews {
+            p.look(i);
+        }
     }
     fn read(&self, r: &Request, ino: INodeNo, _fh: FileHandle, off: u64, size: u32, _f: OpenFlags, _l: Option<LockOwner>, reply: ReplyData) {
         let i = id(ino);
@@ -835,7 +861,11 @@ fn main() -> io::Result<()> {
                     c.explain();
                 });
             }
-            let fs = Attic { d: d.clone(), rt: rt.handle().clone(), uid: me, gid: group, direct_ok: false, opened: Default::default() };
+            let fs = Attic {
+                d: d.clone(), rt: rt.handle().clone(), uid: me, gid: group, direct_ok: false, opened: Default::default(),
+                #[cfg(target_os = "linux")]
+                previews: if opts.contains(&"nopreviews") { None } else { preview::Previews::new(d.clone(), std::fs::canonicalize(dir)?, me, group) },
+            };
             let mut c = Config::default();
             c.mount_options = vec![MountOption::RW, MountOption::FSName("attic".into()), MountOption::NoSuid, MountOption::NoDev];
             #[cfg(target_os = "linux")]
@@ -878,7 +908,7 @@ fn main() -> io::Result<()> {
             std::process::exit(0)
         }
         _ => {
-            eprintln!("attic pack <folder> <bucket url>\nattic mount <bucket url> <mount point> <cache folder> <cache MB> [list=<MB of memory for the list of files>] [nolearn]\nattic new-key <file> (makes the key for a new, encrypted drive)\nattic status <cache folder>\nattic sync <cache folder>");
+            eprintln!("attic pack <folder> <bucket url>\nattic mount <bucket url> <mount point> <cache folder> <cache MB> [list=<MB of memory for the list of files>] [nolearn] [nopreviews]\nattic new-key <file> (makes the key for a new, encrypted drive)\nattic status <cache folder>\nattic sync <cache folder>");
             #[cfg(target_os = "macos")]
             eprintln!("attic unmount <cache folder>\nAfter the cache size of attic mount: o=<option>[,<option>...] for mount options of macOS. o=nowatcher keeps the mount when this program dies.");
             std::process::exit(2)

@@ -18,6 +18,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 zstd = "0.14.6"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+md5 = "0.8.1"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 icu_normalizer = "2.4"
 
