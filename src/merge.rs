@@ -25,6 +25,7 @@ struct Old {
     n: Node,
     name: Vec<u8>,
     runs: Vec<Run>,
+    tags: Vec<u8>,
 }
 impl Old {
     fn blocks(&self) -> Vec<u32> {
@@ -92,8 +93,9 @@ struct Work<'a> {
 }
 impl Work<'_> {
     /// Puts a file in the list as it should be. Without runs, a large one keeps those it has.
-    fn row(&self, id: u32, n: &Node, name: &[u8], runs: &[Run]) {
+    fn row(&self, id: u32, n: &Node, name: &[u8], runs: &[Run], tags: &[u8]) {
         self.t.list.apply(&Rec::Node { id, node: *n, name });
+        self.t.list.set_tags(id, tags);
         runs.iter().for_each(|&r| self.t.list.apply(&Rec::Run(n.first, r)));
     }
     /// A block that a file here needs keeps the place it had, unless it was only stored anew elsewhere.
@@ -127,7 +129,7 @@ impl Work<'_> {
             // The places that they tell of can be those of what they wrote before they deleted it, or even after.
             self.mine.extend(o.blocks());
         }
-        self.row(id, &Node { parent: dir, ..o.n }, name, &o.runs);
+        self.row(id, &Node { parent: dir, ..o.n }, name, &o.runs, &o.tags);
         o.blocks().into_iter().for_each(|b| self.keep(b, !o.n.is_large()));
         // For the others these blocks can be empty by now, or hold what was written there last, so they hear again where they are.
         for b in o.blocks() {
@@ -136,7 +138,7 @@ impl Work<'_> {
             }
         }
         self.kept.insert(id);
-        self.redo.insert(id, WROTE | MOVED | SET);
+        self.redo.insert(id, ALL);
     }
     /// Both computers wrote this file. The one from here becomes a file of its own beside it.
     fn split(&mut self, packs: &mut Packs, id: u32, dir: u32, name: &[u8]) -> io::Result<()> {
@@ -146,7 +148,8 @@ impl Work<'_> {
         let large = o.n.is_large() && !o.runs.is_empty();
         let n = if large || o.n.is_large() { Node { size: 0, first: 0, aux: 0, ..o.n } } else { o.n };
         let new = list.create(Node { parent: dir, ..n }, &name).ok_or_else(|| Error::other("no file number is left"))?;
-        self.redo.insert(new, WROTE | MOVED | SET);
+        list.set_tags(new, &o.tags);
+        self.redo.insert(new, ALL);
         if large {
             let mut first = None;
             for r in &o.runs {
@@ -187,8 +190,8 @@ impl Work<'_> {
             let o = self.old[&id].clone();
             let up = o.n.parent;
             let known = self.t.is_dir(up) || self.old.get(&up).is_some_and(|o| o.n.is_dir());
-            self.row(id, &Node { parent: if known { up } else { ROOT }, ..o.n }, &o.name, &[]);
-            self.redo.insert(id, WROTE | MOVED | SET);
+            self.row(id, &Node { parent: if known { up } else { ROOT }, ..o.n }, &o.name, &[], &o.tags);
+            self.redo.insert(id, ALL);
             next = Some(up).filter(|&up| known && !self.t.is_dir(up));
         }
     }
@@ -214,6 +217,12 @@ impl Work<'_> {
                     let name = self.t.row(kid).map(|x| x.1).unwrap_or_default();
                     self.place(kid, stays, &name);
                     look.push(kid);
+                }
+                let (a, b) = (self.t.list.tags(stays), self.t.list.tags(goes));
+                let all = all_tags(&a, &b);
+                if all != a {
+                    self.t.list.set_tags(stays, &all);
+                    *self.redo.entry(stays).or_default() |= TAGGED;
                 }
                 self.t.kill(goes);
                 self.redo.insert(goes, 0);
@@ -278,7 +287,7 @@ impl Drive {
             Rec::Node { id, node, name } => {
                 let c = theirs.entry(id).or_default();
                 plain = (id, c.did);
-                c.did |= if node.is_dir() { 0 } else { WROTE | MOVED | SET };
+                c.did |= if node.is_dir() { 0 } else { ALL };
                 c.node = Some(Some((node, name.to_vec())));
             }
             Rec::Dead(id) => theirs.entry(id).or_default().node = Some(None),
@@ -361,7 +370,7 @@ impl Drive {
         let mut room = 0;
         for (&id, c) in &theirs {
             let Some((n, name)) = t.row(id) else { continue };
-            let o = Old { n, name, runs: if n.is_large() { list.runs(n.first).to_vec() } else { vec![] } };
+            let o = Old { n, name, runs: if n.is_large() { list.runs(n.first).to_vec() } else { vec![] }, tags: list.tags(id) };
             if did.contains_key(&id) || matches!(c.node, Some(None)) && !list.links(id).is_empty() {
                 w.was.extend(o.blocks().into_iter().map(|b| (b, list.place(b))).map(|(b, p)| (b, (p.loc, p.cuts))));
             }
@@ -415,7 +424,7 @@ impl Drive {
         // What was deleted anywhere is still needed here as long as a program has it open. Others know nothing of that.
         let held: HashSet<u32> = open.iter().filter(|id| !back.contains(id)).filter_map(|&id| {
             let n = t.get(id).filter(|n| n.parent == NONE || theirs.get(&id).is_some_and(|c| matches!(c.node, Some(None))))?;
-            Some(Old { n, name: vec![], runs: if n.is_large() { list.runs(n.first).to_vec() } else { vec![] } }.blocks())
+            Some(Old { n, name: vec![], runs: if n.is_large() { list.runs(n.first).to_vec() } else { vec![] }, tags: vec![] }.blocks())
         }).flatten().collect();
         let mut left = HashSet::new();
         Rec::each(&v, |r| match r {
@@ -460,6 +469,11 @@ impl Drive {
             }
             let Some((theirs_n, theirs_name)) = t.row(id) else { continue };
             let (mut n, mut name) = (theirs_n, theirs_name);
+            let mut tags = list.tags(id);
+            if what & TAGGED != 0 {
+                // When both changed them, a tag that was taken off can come back, but none gets lost.
+                tags = if c.did & TAGGED != 0 { all_tags(&o.tags, &tags) } else { o.tags.clone() };
+            }
             if what & MOVED != 0 {
                 (n.parent, name) = (o.n.parent, o.name.clone());
             }
@@ -485,7 +499,7 @@ impl Drive {
                     w.kept.insert(id);
                 }
             }
-            w.row(id, &n, &name, &runs);
+            w.row(id, &n, &name, &runs, &tags);
             if what & WROTE != 0 && w.kept.contains(&id) || !runs.is_empty() {
                 o.blocks().into_iter().for_each(|b| w.keep(b, !o.n.is_large()));
             } else if w.kept.contains(&id) && n.is_packed() {
@@ -758,9 +772,10 @@ impl Drive {
                 Rec::Node { id, node, name } => {
                     at = if ids.contains(&id) { id } else { NONE };
                     if at != NONE {
-                        files.insert(id, Old { n: node, name: name.to_vec(), runs: vec![] });
+                        files.insert(id, Old { n: node, name: name.to_vec(), runs: vec![], tags: vec![] });
                     }
                 }
+                Rec::Tags(id, x) => if let Some(o) = files.get_mut(&id) { o.tags = x.to_vec() },
                 Rec::Dead(id) => _ = files.remove(&id),
                 Rec::Run(first, r) => if let Some(o) = files.get_mut(&at) && o.n.first == first { o.runs.push(r) },
                 _ => {}
@@ -777,7 +792,7 @@ impl Drive {
         }
         Ok(ids.iter().map(|&id| (id, files.get(&id).map(|o| {
             let mut v = vec![];
-            put_row(&mut v, id, &o.n, &o.name, &o.runs);
+            put_row(&mut v, id, &o.n, &o.name, &o.runs, &o.tags);
             o.blocks().iter().for_each(|b| if let Some(&(l, c)) = places.get(b) { put_place(*b, l, c, &mut v) });
             (o.n, v)
         }))).collect())

@@ -22,6 +22,7 @@ struct Item {
     name: Vec<u8>,
     kids: Vec<u32>,
     run: Vec<Run>,
+    tags: Vec<u8>,
 }
 
 struct Writer {
@@ -74,7 +75,7 @@ pub async fn pack(src: &Path, store: Arc<Store>) -> io::Result<()> {
     }
     let mut t: Vec<Item> = vec![];
     let add = |t: &mut Vec<Item>, n: Node, name: &[u8]| {
-        t.push(Item { n, name: name.to_vec(), kids: vec![], run: vec![] });
+        t.push(Item { n, name: name.to_vec(), kids: vec![], run: vec![], tags: vec![] });
         t.len() as u32 - 1
     };
     let mut paths: Vec<PathBuf> = vec![src.to_path_buf()];
@@ -92,6 +93,7 @@ pub async fn pack(src: &Path, store: Arc<Store>) -> io::Result<()> {
             }
             let id = add(&mut t, Node { mode: md.mode() as u16, parent: d, size: if kind == libc::S_IFDIR { 0 } else { md.size() }, mtime: stamp(&md), ..Default::default() }, k.file_name().as_bytes());
             t[d as usize].kids.push(id);
+            t[id as usize].tags = crate::os::tags_of(&k.path());
             paths.push(k.path());
             if kind == libc::S_IFDIR {
                 q.push_back(id);
@@ -156,7 +158,7 @@ pub async fn pack(src: &Path, store: Arc<Store>) -> io::Result<()> {
     let mut parts: Vec<(u32, usize, usize, u64, Vec<u8>)> = vec![];
     for (i, x) in t.chunks(PART).enumerate() {
         let mut raw = vec![];
-        x.iter().enumerate().for_each(|(k, x)| put_row(&mut raw, (i * PART + k) as u32, &x.n, &x.name, &x.run));
+        x.iter().enumerate().for_each(|(k, x)| put_row(&mut raw, (i * PART + k) as u32, &x.n, &x.name, &x.run, &x.tags));
         name += 1;
         parts.push((FILES, i * PART, x.len(), name, store.wrap(&part_name(name), &raw)?));
     }

@@ -273,7 +273,7 @@ impl Drive {
                         before = m.nodes.get(&id).copied().unwrap_or(0);
                         // A version from before there were these marks says nothing after it.
                         let file = matches!(r, Rec::Node { node, .. } if !node.is_dir());
-                        m.nodes.insert(id, if file { WROTE | MOVED | SET } else { before });
+                        m.nodes.insert(id, if file { ALL } else { before });
                         touched.0.insert(id);
                     }
                     Rec::Did(id, what) => _ = m.nodes.insert(id, before | what),
@@ -921,6 +921,41 @@ impl Drive {
         Ok(())
     }
 
+    /// The tags of a file, see tree::tags.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn tags(&self, id: u32) -> Vec<u8> {
+        self.tree.read().unwrap().list.tags(id)
+    }
+    /// Sets a tag, or takes it off without a value. must: whether it has to be there already, or must not be.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn tag(&self, id: u32, name: &[u8], value: Option<&[u8]>, must: Option<bool>) -> Res<()> {
+        let t = self.tree.write().unwrap();
+        t.get(id).ok_or(libc::ENOENT)?;
+        let old = t.list.tags(id);
+        match (must, tag(&old, name)) {
+            (Some(true), None) => return Err(libc::ENODATA),
+            (Some(false), Some(_)) => return Err(libc::EEXIST),
+            (_, x) if x == value => return Ok(()),
+            _ => {}
+        }
+        let new = with_tag(&old, name, value);
+        if new.len() > MAX_TAGS && new.len() > old.len() {
+            return Err(libc::ENOSPC);
+        }
+        t.list.set_tags(id, &new);
+        self.log(&t, &[(id, TAGGED)]);
+        Ok(())
+    }
+    /// Somebody else than root wrote to this file, so it does not lend out its owner's rights any more.
+    pub fn harmless(&self, id: u32) -> Res<bool> {
+        let m = self.node(id)?.mode;
+        let off = m & 0o4000 | if m & 0o010 != 0 { m & 0o2000 } else { 0 };
+        if off != 0 {
+            self.set(id, Some(m & !off), None)?;
+        }
+        Ok(off != 0)
+    }
+
     // ---- names ----
 
     pub fn make(&self, dir: u32, name: &[u8], mode: u16, content: &[u8]) -> Res<u32> {
@@ -937,7 +972,7 @@ impl Drive {
             }
             let id = t.list.create(Node { mode, parent: dir, mtime: now(), ..Default::default() }, name).ok_or(libc::ENOSPC)?;
             t.change(dir, |n| n.mtime = now());
-            self.log(&t, &[(id, WROTE | MOVED | SET), (dir, 0)]);
+            self.log(&t, &[(id, ALL), (dir, 0)]);
             id
         };
         if !content.is_empty() {

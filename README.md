@@ -93,9 +93,9 @@ The last column depends on your network speed. Lookups in a large database are s
 - **Encryption is new, and a choice for new drives only.** Nobody else has checked it. Without it, R2 and S3 encrypt what they keep, but they hold the key.
 - **Only Attic can read its storage.** Files are packed and compressed in the bucket.
 - **Previews in Folio download the photos on the screen.** Folio reads the whole photo for each one, then keeps the preview.
-- **No extended attributes**, which some programs use for tags.
+- **File tags work on Linux only.** Tags and notes that programs attach to a file (extended attributes, the `user.*` ones) are kept in a version newer than 0.1.0, up to 128 KB for each file. macOS can't use them on a drive that is mounted this way. When two computers tag the same file before they heard of each other, it keeps the tags of both, and a tag that one of them took off can come back.
 
-Next come file tags and a Mac version that is ready for real files.
+Next comes a Mac version that is ready for real files.
 
 ## Encryption
 

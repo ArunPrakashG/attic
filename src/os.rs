@@ -51,6 +51,22 @@ mod this {
         }
         Ok(())
     }
+    /// The tags of a file, as the drive keeps them. None where the file system has no tags.
+    pub fn tags_of(p: &Path) -> Vec<u8> {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(p) = std::ffi::CString::new(p.as_os_str().as_bytes()) else { return vec![] };
+        let mut names = vec![0u8; 64 << 10];
+        let n = unsafe { libc::llistxattr(p.as_ptr(), names.as_mut_ptr().cast(), names.len()) };
+        let mut v = vec![];
+        for name in names[..n.max(0) as usize].split_inclusive(|b| *b == 0).filter(|n| n.starts_with(b"user.")) {
+            let mut x = vec![0u8; 64 << 10];
+            let n = unsafe { libc::lgetxattr(p.as_ptr(), name.as_ptr().cast(), x.as_mut_ptr().cast(), x.len()) };
+            if n >= 0 {
+                v = crate::tree::all_tags(&v, &crate::tree::with_tag(&[], &name[..name.len() - 1], Some(&x[..n as usize])));
+            }
+        }
+        v
+    }
     /// btrfs can mark a file as not worth compressing once a part of it did not shrink. This takes the mark off for good.
     pub fn keep_compressing(f: &File) {
         unsafe { libc::fsetxattr(f.as_raw_fd(), c"btrfs.compression".as_ptr(), b"zstd".as_ptr().cast(), 4, 0) };
@@ -131,6 +147,10 @@ mod this {
     /// faster than waiting until it is all there, which macOS itself does not do for fsync either.
     pub fn sync_in_order(f: &File) -> io::Result<bool> {
         Ok(unsafe { libc::fcntl(f.as_raw_fd(), libc::F_BARRIERFSYNC) } == 0)
+    }
+    /// The drive has no tags on macOS.
+    pub fn tags_of(_p: &Path) -> Vec<u8> {
+        vec![]
     }
     /// APFS does not compress what programs write.
     pub fn keep_compressing(_f: &File) {}

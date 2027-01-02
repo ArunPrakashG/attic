@@ -54,8 +54,12 @@ class Computer:
         return subprocess.run(["sudo", "timeout", "60", BIN, "sync", self.cache], capture_output=True, text=True).stdout
 
 
+def tags(p):
+    return {n: os.getxattr(p, n) for n in sorted(os.listxattr(p))}
+
+
 def view(root):
-    """path -> type, mode, time, which names are one file, and the content"""
+    """path -> type, mode, time, which names are one file, the content, and the tags"""
     out, same, seen = {}, {}, {}
     def trouble(x):
         if isinstance(x, FileNotFoundError):
@@ -78,11 +82,11 @@ def view(root):
             if stat.S_ISLNK(s.st_mode):
                 out[r] = ("link", os.readlink(p))
             elif stat.S_ISDIR(s.st_mode):
-                out[r] = ("dir", s.st_mode)
+                out[r] = ("dir", s.st_mode, tags(p))
             else:
                 if s.st_ino not in seen:
                     seen[s.st_ino] = hashlib.md5(open(p, "rb").read()).hexdigest() if s.st_size else ""
-                out[r] = ("file", s.st_mode, s.st_size, s.st_mtime_ns, s.st_nlink, same.setdefault(s.st_ino, r), seen[s.st_ino])
+                out[r] = ("file", s.st_mode, s.st_size, s.st_mtime_ns, s.st_nlink, same.setdefault(s.st_ino, r), seen[s.st_ino], tags(p))
     return out
 
 
@@ -115,8 +119,8 @@ def work(c, seed, steps, held):
     mine = f"{c.root}/only-{c.name}"
     os.makedirs(mine, exist_ok=True)
     for i in range(steps):
-        op = rnd.choices(["write", "part", "append", "cut", "delete", "move", "mkdir", "movedir", "rmtree", "hard", "chmod", "save", "link", "own", "hold", "read"],
-                         [16, 16, 8, 5, 8, 12, 8, 5, 2, 5, 4, 10, 2, 8, 3, 8])[0]
+        op = rnd.choices(["write", "part", "append", "cut", "delete", "move", "mkdir", "movedir", "rmtree", "hard", "chmod", "save", "link", "own", "hold", "read", "tag"],
+                         [16, 16, 8, 5, 8, 12, 8, 5, 2, 5, 4, 10, 2, 8, 3, 8, 8])[0]
         try:
             if op == "write":
                 open(path(), "wb").write(rnd.randbytes(rnd.choice(SIZES)))
@@ -160,11 +164,19 @@ def work(c, seed, steps, held):
             elif op == "own":
                 n, data = f"{mine}/f{rnd.randrange(9)}", rnd.randbytes(rnd.choice(SIZES))
                 open(n, "wb").write(data)
+                os.setxattr(n, "user.own", hashlib.md5(data).hexdigest().encode() if data else b"")
                 own[os.path.basename(n)] = hashlib.md5(data).hexdigest() if data else ""
             elif op == "hold" and held is not None:
                 held.append(os.open(path(), os.O_RDWR))
             elif op == "read":
                 open(path(), "rb").read()
+            elif op == "tag":
+                p = path() if rnd.random() < 0.8 else folder()
+                n = f"user.t{rnd.randrange(3)}"
+                if rnd.random() < 0.3:
+                    os.removexattr(p, n)
+                else:
+                    os.setxattr(p, n, rnd.randbytes(rnd.choice([0, 9, 3000])))
         except OSError as x:
             if x.errno in (5, 11, 28, 35, 116, 117) or x.errno == 22 and op != "movedir":
                 bad.append(f"{c.name}: {op}: {x}")
@@ -305,6 +317,29 @@ now, _ = same(cs, "after a folder came back")
 os.close(inside)
 if "back/file" not in now:
     fail("the folder that came back is empty")
+# Both put tags on the same files without hearing of each other, and do other things to them: no tag gets lost.
+for i in range(3):
+    open(f"{cs[0].root}/tagged-{i}", "wb").write(b"before")
+os.mkdir(f"{cs[0].root}/tagged-d")
+same(cs, "with files to tag")
+[c.mode("nolog") for c in cs]
+for c in cs:
+    for n in ("0", "1", "2", "d"):
+        os.setxattr(f"{c.root}/tagged-{n}", f"user.{c.name}", c.name.encode())
+        os.setxattr(f"{c.root}/tagged-{n}", "user.both", c.name.encode())
+    os.mkdir(f"{c.root}/tagged-new")
+    os.setxattr(f"{c.root}/tagged-new", f"user.{c.name}", b"x")
+open(f"{cs[0].root}/tagged-1", "wb").write(b"after")
+os.rename(f"{cs[1].root}/tagged-2", f"{cs[1].root}/tagged-3")
+time.sleep(1)
+[c.mode("ok") for c in cs]
+now, _ = same(cs, "after both put tags on the same files")
+for n in ("0", "1", "3", "d", "new"):
+    t = now[f"tagged-{n}"][-1]
+    if not {"user.one", "user.two"} <= set(t) or n != "new" and t["user.both"] not in (b"one", b"two"):
+        fail(f"tagged-{n} lost a tag: {t}")
+if open(f"{cs[1].root}/tagged-1", "rb").read() != b"after" or any("(from" in k for k in now if k.startswith("tagged")):
+    fail("a tag got in the way of the content")
 conflicts = 0
 for r in range(ROUNDS):
     kind = ["apart", "apart", "together", "apart and killed", "reply lost", "new computer"][r % 6]
@@ -361,6 +396,8 @@ for r in range(ROUNDS):
         for n, h in c.own.items():
             if now.get(f"only-{c.name}/{n}", [None] * 7)[6] != h:
                 fail(f"round {r}, {kind}: {c.name}'s own file {n} is not as it was written")
+            if now[f"only-{c.name}/{n}"][7].get("user.own") != h.encode():
+                fail(f"round {r}, {kind}: {c.name}'s own file {n} lost its tag")
     if kind == "new computer":
         cs[1].down()
         subprocess.run(["sudo", "rm", "-rf", cs[1].cache])

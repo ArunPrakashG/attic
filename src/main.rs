@@ -179,6 +179,20 @@ impl Attic {
             Err(x) => reply.error(no(x)),
         }
     }
+    #[cfg(target_os = "linux")]
+    fn tag(x: &[u8], size: u32, reply: ReplyXattr) {
+        match size {
+            0 => reply.size(x.len() as u32),
+            n if (n as usize) < x.len() => reply.error(Errno::ERANGE),
+            _ => reply.data(x),
+        }
+    }
+    /// Has the kernel ask for the permissions of a file again.
+    #[cfg(target_os = "linux")]
+    fn look_again(&self, i: u32) {
+        let d = self.d.clone();
+        self.rt.spawn_blocking(move || if let Some(f) = d.with.kernel.get() { f(&Tell::File(i)) });
+    }
     /// Counts an open file and picks how the kernel may treat it.
     fn begin(&self, i: u32, n: &Node, write: bool, reply: &ReplyOpen) -> (FileHandle, FopenFlags, Option<Arc<BackingId>>) {
         let flags = FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_NOFLUSH;
@@ -229,8 +243,9 @@ impl Filesystem for Attic {
         let _ = c.add_capabilities(InitFlags::FUSE_ASYNC_READ);
         #[cfg(target_os = "macos")]
         let _ = c.add_capabilities(InitFlags::FUSE_RENAME_EXCL);
+        // Without the last one, the kernel asks for a tag with special rights before every write.
         #[cfg(target_os = "linux")]
-        for f in [InitFlags::FUSE_DO_READDIRPLUS, InitFlags::FUSE_PARALLEL_DIROPS, InitFlags::FUSE_CACHE_SYMLINKS, InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP] {
+        for f in [InitFlags::FUSE_DO_READDIRPLUS, InitFlags::FUSE_PARALLEL_DIROPS, InitFlags::FUSE_CACHE_SYMLINKS, InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP, InitFlags::FUSE_HANDLE_KILLPRIV_V2] {
             let _ = c.add_capabilities(f);
         }
         #[cfg(target_os = "linux")]
@@ -260,7 +275,7 @@ impl Filesystem for Attic {
             Err(x) => reply.error(no(x)),
         }
     }
-    fn setattr(&self, _r: &Request, ino: INodeNo, s: SetAttr, _fh: Option<FileHandle>, _k: bool, reply: ReplyAttr) {
+    fn setattr(&self, _r: &Request, ino: INodeNo, s: SetAttr, _fh: Option<FileHandle>, kill: bool, reply: ReplyAttr) {
         let i = id(ino);
         if s.uid.is_some_and(|u| u != self.uid) || s.gid.is_some_and(|g| g != self.gid) {
             return reply.error(Errno::EPERM); // everything belongs to the person who mounted the drive
@@ -271,6 +286,9 @@ impl Filesystem for Attic {
         });
         let (d, a, uid, gid) = (self.d.clone(), self.d.clone(), self.uid, self.gid);
         let rest = move |d: &Drive| {
+            if kill && s.mode.is_none() {
+                d.harmless(i)?;
+            }
             if s.mode.is_some() || mtime.is_some() {
                 d.set(i, s.mode.map(|m| m.bits()), mtime)?;
             }
@@ -469,8 +487,14 @@ impl Filesystem for Attic {
             }
         }
     }
-    fn write(&self, _r: &Request, ino: INodeNo, _fh: FileHandle, off: u64, data: &[u8], _w: WriteFlags, _f: OpenFlags, _l: Option<LockOwner>, reply: ReplyWrite) {
+    fn write(&self, _r: &Request, ino: INodeNo, _fh: FileHandle, off: u64, data: &[u8], w: WriteFlags, _f: OpenFlags, _l: Option<LockOwner>, reply: ReplyWrite) {
         let i = id(ino);
+        #[cfg(target_os = "linux")]
+        if w.contains(WriteFlags::FUSE_WRITE_KILL_SUIDGID) && self.d.harmless(i) == Ok(true) {
+            self.look_again(i);
+        }
+        #[cfg(target_os = "macos")]
+        let _ = w;
         match self.d.write(i, off, data) {
             Ok(true) => reply.written(data.len() as u32),
             Err(x) => reply.error(no(x)),
@@ -492,6 +516,35 @@ impl Filesystem for Attic {
             }
         }
     }
+    /// Tags (extended attributes) as Linux has them. Only those that belong to people and their programs: system.* and
+    /// security.* are for rights that this drive does not have. macOS does not ask, see trifle().
+    #[cfg(target_os = "linux")]
+    fn getxattr(&self, _r: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
+        if !name.as_bytes().starts_with(b"user.") {
+            return reply.error(Errno::EOPNOTSUPP);
+        }
+        match tree::tag(&self.d.tags(id(ino)), name.as_bytes()) {
+            Some(x) => Self::tag(x, size, reply),
+            None => reply.error(Errno::NO_XATTR),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    fn listxattr(&self, _r: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
+        let names: Vec<u8> = tree::tags(&self.d.tags(id(ino))).flat_map(|x| [x.0, b"\0"].concat()).collect();
+        Self::tag(&names, size, reply);
+    }
+    #[cfg(target_os = "linux")]
+    fn setxattr(&self, _r: &Request, ino: INodeNo, name: &OsStr, value: &[u8], f: XattrFlags, _at: u32, _k: bool, reply: ReplyEmpty) {
+        if !name.as_bytes().starts_with(b"user.") {
+            return reply.error(Errno::EOPNOTSUPP);
+        }
+        let must = if f.contains(XattrFlags::XATTR_CREATE) { Some(false) } else { f.contains(XattrFlags::XATTR_REPLACE).then_some(true) };
+        Self::empty(self.d.tag(id(ino), name.as_bytes(), Some(value), must), reply);
+    }
+    #[cfg(target_os = "linux")]
+    fn removexattr(&self, _r: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        Self::empty(self.d.tag(id(ino), name.as_bytes(), None, Some(true)), reply);
+    }
     fn fallocate(&self, _r: &Request, ino: INodeNo, _fh: FileHandle, offset: u64, length: u64, mode: FallocateFlags, reply: ReplyEmpty) {
         #[cfg(target_os = "linux")]
         if mode == FallocateFlags::FALLOC_FL_KEEP_SIZE {
@@ -503,7 +556,12 @@ impl Filesystem for Attic {
         let (d, i, end) = (self.d.clone(), id(ino), offset + length);
         self.rt.spawn(async move {
             let grow = d.node(i).is_ok_and(|n| n.size < end);
-            Self::empty(if grow { d.resize_wait(i, end).await } else { Ok(()) }, reply)
+            let r = if grow { d.resize_wait(i, end).await } else { Ok(()) }.and_then(|_| d.harmless(i));
+            let changed = r == Ok(true);
+            Self::empty(r.map(|_| ()), reply);
+            if changed && let Some(f) = d.with.kernel.get() {
+                f(&Tell::File(i));
+            }
         });
     }
     /// Linux releases a file right after the last close. macOS may take its time.
