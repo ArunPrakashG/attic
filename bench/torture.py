@@ -7,6 +7,10 @@ rnd = random.Random(seed)
 SIZES = [0, 1, 100, 4096, 70_000, 400_000, 524_288, 524_289, 1_048_576, 1_500_000, 5_000_000]
 
 
+def tags(p):
+    return {n: os.getxattr(p, n) for n in sorted(os.listxattr(p)) if n.startswith("user.")}
+
+
 def tree(root):
     out, same = {}, {}
     for d, dirs, files in os.walk(root):
@@ -18,10 +22,10 @@ def tree(root):
             if stat.S_ISLNK(s.st_mode):
                 out[r] = ("link", os.readlink(p))
             elif stat.S_ISDIR(s.st_mode):
-                out[r] = ("dir", s.st_mode)
+                out[r] = ("dir", s.st_mode, tags(p))
             else:
                 # Which names belong to one file: each says the first name that was seen for it.
-                out[r] = ("file", s.st_mode, s.st_size, s.st_nlink, same.setdefault(s.st_ino, r))
+                out[r] = ("file", s.st_mode, s.st_size, s.st_nlink, same.setdefault(s.st_ino, r), tags(p))
     return out
 
 
@@ -83,8 +87,8 @@ def pwrite(p, off, data, how):
 
 
 for i in range(count):
-    op = rnd.choices(["new", "write", "append", "cut", "delete", "move", "mkdir", "rmtree", "link", "save", "chmod", "map", "hold", "copy", "swap", "read", "log", "hard"],
-                     [20, 20, 12, 8, 8, 8, 4, 0.5, 2, 8, 3, 4, 4, 4, 2, 10, 6, 9])[0]
+    op = rnd.choices(["new", "write", "append", "cut", "delete", "move", "mkdir", "rmtree", "link", "save", "chmod", "map", "hold", "copy", "swap", "read", "log", "hard", "tag"],
+                     [20, 20, 12, 8, 8, 8, 4, 0.5, 2, 8, 3, 4, 4, 4, 2, 10, 6, 9, 9])[0]
     f = rnd.choice(files) if files else None
     if op == "new" or not f:
         p = os.path.join(rnd.choice(dirs), f"f{seed}-{i}")
@@ -141,6 +145,14 @@ for i in range(count):
                     os.fsync(h.fileno())
             os.replace(t, os.path.join(r, f))
         both(save)
+    elif op == "tag":  # what belongs to a file or folder beside its content
+        p, n, data = rnd.choice([f, f, rnd.choice(dirs)]), f"user.t{rnd.randrange(4)}", content(rnd.choice([0, 1, 20, 3000]))
+        if rnd.random() < 0.3:
+            both(lambda r: os.removexattr(os.path.join(r, p), n))
+        else:
+            how = rnd.choice([0, 0, 0, os.XATTR_CREATE, os.XATTR_REPLACE])
+            both(lambda r: os.setxattr(os.path.join(r, p), n, data, how))
+        both(lambda r: tags(os.path.join(r, p)))
     elif op == "chmod":
         m = rnd.choice([0o600, 0o644, 0o755])
         both(lambda r: os.chmod(os.path.join(r, f), m))

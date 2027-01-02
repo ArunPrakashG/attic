@@ -135,7 +135,7 @@ impl Tree {
     }
     pub fn put_node(&self, v: &mut Vec<u8>, id: u32) {
         match self.row(id) {
-            Some((n, name)) => put_row(v, id, &n, &name, &if n.is_large() { self.list.runs(n.first).to_vec() } else { vec![] }),
+            Some((n, name)) => put_row(v, id, &n, &name, &if n.is_large() { self.list.runs(n.first).to_vec() } else { vec![] }, &self.list.tags(id)),
             None => Rec::Dead(id).put(v),
         }
     }
@@ -146,8 +146,45 @@ impl Tree {
     }
 }
 
-/// A file as records.
-pub fn put_row(v: &mut Vec<u8>, id: u32, n: &Node, name: &[u8], runs: &[Run]) {
+/// Most that the tags of one file may take, names and all.
+pub const MAX_TAGS: usize = 128 << 10;
+/// The tags of a file, one after the other: name and value.
+pub fn tags(mut v: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    std::iter::from_fn(move || {
+        let n = u32::from_le_bytes(v.get(..4)?.try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(v.get(4..8)?.try_into().unwrap()) as usize;
+        let x = (v.get(8..8 + n)?, v.get(8 + n..8 + n + len)?);
+        v = &v[8 + n + len..];
+        Some(x)
+    })
+}
+pub fn tag<'a>(v: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    tags(v).find(|x| x.0 == name).map(|x| x.1)
+}
+/// The same tags with this one set, or without it.
+pub fn with_tag(v: &[u8], name: &[u8], value: Option<&[u8]>) -> Vec<u8> {
+    let mut new = vec![];
+    for (n, x) in tags(v).filter(|x| x.0 != name).chain(value.map(|x| (name, x))) {
+        new.extend((n.len() as u32).to_le_bytes());
+        new.extend((x.len() as u32).to_le_bytes());
+        new.extend(n);
+        new.extend(x);
+    }
+    new
+}
+/// The tags of both. Where they differ, the first ones count. What would be too much stays out.
+pub fn all_tags(first: &[u8], more: &[u8]) -> Vec<u8> {
+    let mut v = first.to_vec();
+    for (n, x) in tags(more).filter(|x| tag(first, x.0).is_none()) {
+        if v.len() + 8 + n.len() + x.len() <= MAX_TAGS {
+            v = with_tag(&v, n, Some(x));
+        }
+    }
+    v
+}
+
+/// A file as records. Without a record for its tags, it has none.
+pub fn put_row(v: &mut Vec<u8>, id: u32, n: &Node, name: &[u8], runs: &[Run], tags: &[u8]) {
     v.push(NODE);
     for x in [id, n.parent, if n.is_dir() { 0 } else { n.first }, n.aux] {
         v.extend(x.to_le_bytes());
@@ -158,6 +195,9 @@ pub fn put_row(v: &mut Vec<u8>, id: u32, n: &Node, name: &[u8], runs: &[Run]) {
     v.extend((name.len() as u16).to_le_bytes());
     v.extend(name);
     runs.iter().for_each(|&r| Rec::Run(n.first, r).put(v));
+    if !tags.is_empty() {
+        Rec::Tags(id, tags).put(v);
+    }
 }
 
 pub fn now() -> i64 {
@@ -238,11 +278,14 @@ const OWN: u8 = 19;
 const DID: u8 = 20;
 const THEIRS: u8 = 21;
 const SEG_ID: u8 = 22;
+const TAGS: u8 = 23;
 
 pub enum Rec<'a> {
     Node { id: u32, node: Node, name: &'a [u8] },
     Dead(u32),
     Run(u32, Run),
+    /// Follows the Node of a file that has tags (extended attributes). Older versions stop at this record.
+    Tags(u32, &'a [u8]),
     Loc(u32, Loc),
     /// Follows the Loc of a block that is stored in several pieces.
     Cuts(u32, Cuts),
@@ -274,10 +317,12 @@ pub enum Rec<'a> {
     /// In the journal, around what came from another computer: the bucket has it already.
     Theirs(bool),
 }
-/// The content, the place in the folders, or the time and permissions.
+/// The content, the place in the folders, the time and permissions, or the tags.
 pub const WROTE: u8 = 1;
 pub const MOVED: u8 = 2;
 pub const SET: u8 = 4;
+pub const TAGGED: u8 = 8;
+pub const ALL: u8 = WROTE | MOVED | SET | TAGGED;
 
 impl Rec<'_> {
     pub fn put(&self, v: &mut Vec<u8>) {
@@ -290,6 +335,10 @@ impl Rec<'_> {
             Rec::Data { b, at, data } => {
                 w(DATA, &[b, at, data.len() as u32]);
                 v.extend(data);
+            }
+            Rec::Tags(id, x) => {
+                w(TAGS, &[id, x.len() as u32]);
+                v.extend(x);
             }
             Rec::Saved => w(SAVED, &[]),
             Rec::Dead(id) => w(DEAD, &[id]),
@@ -324,7 +373,7 @@ impl Rec<'_> {
         while p < data.len() {
             let tag = data[p];
             p += 1;
-            let words = match tag { NODE => 4, DEAD | DIRTY | HERE | GONE | THEIRS => 1, RUN | BOOT | SEG_ID => 4, UPTO => 2, LOC | COUNT | PART => 5, SEG | DID => 2, DATA => 3, CUTS => 9, OWN => 8, CUT | SENT | SYNC | SAVED => 0, _ => return Err(bad()) };
+            let words = match tag { NODE => 4, DEAD | DIRTY | HERE | GONE | THEIRS => 1, RUN | BOOT | SEG_ID => 4, UPTO => 2, LOC | COUNT | PART => 5, SEG | DID | TAGS => 2, DATA => 3, CUTS => 9, OWN => 8, CUT | SENT | SYNC | SAVED => 0, _ => return Err(bad()) };
             let s = data.get(p..p + words * 4).ok_or_else(bad)?;
             p += words * 4;
             let w = |i: usize| u32::from_le_bytes(s[i * 4..i * 4 + 4].try_into().unwrap());
@@ -342,6 +391,11 @@ impl Rec<'_> {
                         ..Default::default()
                     };
                     Rec::Node { id: w(0), node, name }
+                }
+                TAGS => {
+                    let x = data.get(p..p + w(1) as usize).ok_or_else(bad)?;
+                    p += x.len();
+                    Rec::Tags(w(0), x)
                 }
                 DEAD => Rec::Dead(w(0)),
                 RUN => Rec::Run(w(0), Run { k0: w(1), b0: w(2), count: w(3) }),

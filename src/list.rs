@@ -83,6 +83,8 @@ pub struct List {
     pub items: AtomicI64,
     /// How many of them are further names of a file.
     links: AtomicI64,
+    /// How many files have tags. Most drives have none, and then nobody has to look.
+    tagged: AtomicI64,
     /// The size of all files, in 4 KiB units.
     pub units: AtomicI64,
 }
@@ -147,6 +149,7 @@ impl List {
             CREATE TABLE IF NOT EXISTS nodes(id INTEGER PRIMARY KEY, parent INTEGER, mode INTEGER, first INTEGER, aux INTEGER, size INTEGER, mtime INTEGER, name BLOB);
             CREATE INDEX IF NOT EXISTS names ON nodes(parent, name);
             CREATE INDEX IF NOT EXISTS links ON nodes(first) WHERE mode=8192;
+            CREATE TABLE IF NOT EXISTS tags(id INTEGER PRIMARY KEY, v BLOB);
             CREATE TABLE IF NOT EXISTS runs(b0 INTEGER PRIMARY KEY, count INTEGER, first INTEGER, k0 INTEGER, id INTEGER);
             CREATE INDEX IF NOT EXISTS files ON runs(first, k0);
             CREATE TABLE IF NOT EXISTS blocks(b INTEGER PRIMARY KEY, seg INTEGER, off INTEGER, clen INTEGER, rlen INTEGER, cuts BLOB);
@@ -160,8 +163,9 @@ impl List {
         let last: u32 = db.one("SELECT max(id) FROM nodes", [], |r| r.get::<_, Option<u32>>(0)).flatten().unwrap_or(0);
         let (items, units) = (db.meta(ITEMS), db.meta(UNITS));
         let links: i64 = db.one("SELECT count(*) FROM nodes WHERE mode=8192", [], |r| r.get(0)).unwrap_or(0);
+        let tagged: i64 = db.one("SELECT count(*) FROM tags", [], |r| r.get(0)).unwrap_or(0);
         Ok(List {
-            db: Mutex::new(db), slots: Table::new(MAX_BLOCKS)?, version: Table::new(MAX_BLOCKS / GROUP as usize)?, groups, near: (0..NEAR).map(|_| Mutex::new(None)).collect(),
+            tagged: tagged.into(), db: Mutex::new(db), slots: Table::new(MAX_BLOCKS)?, version: Table::new(MAX_BLOCKS / GROUP as usize)?, groups, near: (0..NEAR).map(|_| Mutex::new(None)).collect(),
             runs: Default::default(), next: 0.into(), next_id: (last + 1).into(), blocks: Numbers::new(vec![]), ids: Numbers::new(vec![]), items: items.into(), links: links.into(), units: units.into(),
         })
     }
@@ -301,12 +305,36 @@ impl List {
     }
     fn kill_in(&self, db: &Db, id: u32) -> Option<(u32, Vec<Run>)> {
         let n = db.node(id)?;
+        self.set_tags_in(db, id, &[]);
         db.run("DELETE FROM nodes WHERE id=?", [id]);
         self.items.fetch_sub(1, Relaxed);
         self.units.fetch_sub(units(&n), Relaxed);
         self.links.fetch_sub(n.is_link() as i64, AcqRel);
         self.forget(id);
         n.is_large().then(|| (n.first, self.drop_runs_in(db, n.first)))
+    }
+
+    /// The tags of a file, see tree::tags.
+    pub fn tags(&self, id: u32) -> Vec<u8> {
+        if self.tagged.load(Acquire) == 0 { vec![] } else { self.tags_in(&self.db(), id) }
+    }
+    fn tags_in(&self, db: &Db, id: u32) -> Vec<u8> {
+        if self.tagged.load(Acquire) == 0 {
+            return vec![];
+        }
+        db.one("SELECT v FROM tags WHERE id=?", [id], |r| r.get(0)).unwrap_or_default()
+    }
+    pub fn set_tags(&self, id: u32, v: &[u8]) {
+        let db = self.db();
+        self.set_tags_in(&db, id, v);
+    }
+    fn set_tags_in(&self, db: &Db, id: u32, v: &[u8]) {
+        if self.tagged.load(Acquire) > 0 {
+            self.tagged.fetch_sub(db.run("DELETE FROM tags WHERE id=?", [id]) as i64, AcqRel);
+        }
+        if !v.is_empty() {
+            self.tagged.fetch_add(db.run("INSERT INTO tags VALUES(?, ?)", params![id, v]) as i64, AcqRel);
+        }
     }
 
     // ---- blocks ----
@@ -487,9 +515,11 @@ impl List {
                 }
                 self.next_id.fetch_max(id + 1, Relaxed);
                 self.insert(&db, id, &n, name);
+                self.set_tags_in(&db, id, &[]); // they come next if there are any
                 db.owner = if n.is_large() { (n.first, id) } else { (NONE, NONE) };
             }
             Rec::Dead(id) => drop(self.kill_in(&db, id)),
+            Rec::Tags(id, v) => self.set_tags_in(&db, id, v),
             Rec::Run(first, run) if first == db.owner.0 => {
                 // A record for a stretch that is there already replaces the old one.
                 db.run("DELETE FROM runs WHERE first=? AND k0>=?", params![first, run.k0]);
@@ -621,17 +651,19 @@ impl List {
         let (mut v, mut n, mut rest) = (vec![], 0, None);
         let db = self.db();
         let limit = PART as u32 + 1;
-        let mut full = |id: u32| {
+        // Files with a lot of tags make a part end early.
+        let mut full = |id: u32, size: usize| {
             n += 1;
-            if n == limit { rest = Some(id) }
-            n == limit
+            let full = n == limit || size > 16 << 20;
+            if full { rest = Some(id) }
+            full
         };
         if kind == FILES {
             for (id, x, name) in db.all(&format!("SELECT {NODE_COLS}, id FROM nodes WHERE id>=? AND id<? ORDER BY id LIMIT ?"), [lo, end, limit], |r| Ok((r.get::<_, u32>(7)?, node(r)?, r.get::<_, Vec<u8>>(6)?))) {
-                if full(id) {
+                if full(id, v.len()) {
                     break;
                 }
-                put_row(&mut v, id, &x, &name, &if x.is_large() { Self::runs_in(&db, x.first) } else { vec![] });
+                put_row(&mut v, id, &x, &name, &if x.is_large() { Self::runs_in(&db, x.first) } else { vec![] }, &self.tags_in(&db, id));
             }
         } else {
             for (b, l, c) in db.all("SELECT b, seg, off, clen, rlen, cuts FROM blocks WHERE b>=? AND b<? AND clen>0 ORDER BY b LIMIT ?", [lo, end, limit], |r| {
@@ -641,7 +673,7 @@ impl List {
                 }
                 Ok((r.get::<_, u32>(0)?, Loc { seg: r.get(1)?, off: r.get(2)?, clen: r.get(3)?, rlen: r.get(4)? }, cuts))
             }) {
-                if full(b) {
+                if full(b, 0) {
                     break;
                 }
                 put_place(b, l, c, &mut v);

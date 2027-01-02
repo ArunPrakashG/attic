@@ -19,6 +19,7 @@ Run them with a `lockcheck` build too (`ATTIC_BIN=<path>`), after every change t
 - `bench/heads.sh`: someone who reads only the start of each file in a folder, among them files stored in one piece.
 - `bench/mac.sh <bucket url>`: everyday use on macOS, with a new start and an empty cache.
 - `bench/links.sh <folder on a drive>`: hard links as real programs use them.
+- `bench/tags.sh <folder on a drive>`: file tags (extended attributes) as real programs use them, compared with a plain disk. `check.sh` and `both.sh` also tag files at random.
 - `bench/mapped.sh`: programs that write through mapped memory, with a stop right after.
 - `bench/keep.sh [MB]`: what is left of the files used every day after a big job wrote its own files and deleted them.
 - `bench/upload.sh [MB]`: how fast changes leave when every upload takes a second and one in ten gets stuck. `VIA=<address>` sends `bench/check.sh` through such a line as well.
