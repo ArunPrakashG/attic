@@ -1,3 +1,19 @@
+# What encryption costs, 2 January 2027
+
+`bench/lockspeed.sh 3`: the same work on a drive without a key and on one with it, in turns. The cache and the test server were on the same NVMe SSD, with no imitated line, so that the network hides nothing. Content that does not compress, and 10,000 small text files.
+
+| | Not encrypted | Encrypted |
+|---|---|---|
+| Copy 1 GB in and send it | 5.4 to 7.2 s, median 6.9 s | 6.8 to 9.9 s, median 8.7 s |
+| Copy 10,000 files in and send them | 3.9 to 4.2 s, median 3.9 s | 3.7 to 4.3 s, median 4.1 s |
+| Read 1 GB from the bucket | 4.7 to 5.5 s, median 5.3 s | 4.8 to 7.5 s, median 6.4 s |
+| Read 10,000 files from the bucket | 0.31 to 0.38 s | 0.33 to 0.39 s |
+| Processor time of Attic to send 1 GB | 2.9 to 3.1 s | 3.1 to 3.7 s |
+| Processor time of Attic to read 1 GB | 2.3 to 2.4 s | 3.6 to 3.7 s |
+| Size in the bucket | 1,074.5 MB | 1,074.8 MB |
+
+Other programs kept the PC very busy (a load of 17 to 22), so the seconds are rough. The processor time says more: about 1.4 s more for each GB read. Over a line of 158 Mbps that GB takes about 50 s to arrive, so encryption should hardly show there.
+
 # Building with the cache on an SSD, 31 December 2026
 
 `bench/rebuild.sh` with the same large game in Rust, 4 build jobs. The cache and the plain folder were on the same NVMe SSD, the test server on a hard disk behind an imitated line of 158 Mbps down and 278 Mbps up. The build makes 3.3 GB of files, all of which fit into the 5 GB cache.
@@ -13,7 +29,7 @@ Other programs were using the PC. From the third round on, the test also counted
 
 Tried and not taken, one run each: compressing at level 1 instead of 6 (63 s), and sending next to nothing before the build is done (59 s). Compressing is about 80% of the 50 s of processor time that Attic needs for such a build, but this PC had cores to spare. With compression at a low priority it took 91 s, while other programs did about three times as much as in the run of 62 s, so that says nothing.
 
-Not measured: a build folder larger than the cache.
+One more run, under a profiler, took 86 s and is not in the table. Not measured: a build folder larger than the cache.
 
 # Building all day, 30 December 2026
 

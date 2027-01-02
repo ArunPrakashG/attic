@@ -16,6 +16,7 @@ Attic looks like a folder. The files live in your own Cloudflare R2 or AWS S3 st
 - **An ordinary folder.** Git, compilers and SQLite work in it, and so do hard links.
 - **Works offline** with what is on your PC. Changes are sent when you're back.
 - **One drive on several computers.** Changes from each one show on the others. If two change the same file, both versions stay. New, and not in release 0.1.0.
+- **Encrypted before upload**, if you choose so when you make the drive. Your storage provider then holds only data that it can't read. New, and not in release 0.1.0.
 
 > [!WARNING]
 > Attic is experimental. Expect bugs, and changes in how it stores files.
@@ -30,12 +31,12 @@ You need a Linux with systemd, a bucket, and an access key for it. Download the 
 
 ```sh
 tar xf attic-*-x86_64-linux.tar.gz && cd attic-*-x86_64-linux/
-./install.sh <bucket url> <folder> <cache MB> [key file]
+./install.sh <bucket url> <folder> <cache MB> [key file of the bucket] [key file of the drive]
 ```
 
 To build it yourself, install Rust and run `cargo build --release` in a copy of this repository, then the same `./install.sh`.
 
-The key file has the key id on line 1 and the secret on line 2, and mode 600. After that the drive starts with your PC.
+The key file of the bucket has the key id on line 1 and the secret on line 2, and mode 600. The one of the drive is only for [encryption](#encryption). After that the drive starts with your PC.
 
 ```sh
 sudo attic status ~/.cache/attic   # connection, what is not sent yet, how much is kept here
@@ -89,12 +90,32 @@ The last column depends on your network speed. Lookups in a large database are s
 - **Experimental.** It has run on one PC so far.
 - **When a save is safe.** A file is on your SSD within about half a second of being closed, and at once when the program asks for it (`fsync`). It reaches your storage a few seconds later.
 - **Several computers need a version newer than 0.1.0 on all of them.** With 0.1.0, only one computer may use a drive. Once a newer version has written to a drive, 0.1.0 can't open it any more.
-- **No encryption of its own yet.** R2 and S3 encrypt what they keep, but they hold the key.
+- **Encryption is new, and a choice for new drives only.** Nobody else has checked it. Without it, R2 and S3 encrypt what they keep, but they hold the key.
 - **Only Attic can read its storage.** Files are packed and compressed in the bucket.
 - **Previews in Folio download the photos on the screen.** Folio reads the whole photo for each one, then keeps the preview.
 - **No extended attributes**, which some programs use for tags.
 
-Next come encryption before upload and a Mac version that is ready for real files. Attic stays experimental until encryption is in.
+Next come file tags and a Mac version that is ready for real files.
+
+## Encryption
+
+Make a key, copy it to a safe place outside this PC, and give it to the installer:
+
+```sh
+./attic new-key ~/.config/attic/drive.key
+./install.sh <bucket url> <folder> <cache MB> <key file of the bucket> ~/.config/attic/drive.key
+```
+
+**Without that file nobody can read the drive, and that includes you.** There is no way to recover it. Every other computer that uses the drive needs a copy.
+
+- File contents, names, folders, sizes and dates are encrypted on your PC with AES-256-GCM before they are sent.
+- Opening a part of a file still downloads only that part.
+- Data that was changed, moved around or replaced in the bucket is refused, and you get an error.
+- Your provider still sees how many objects there are, how large they are, and when each is written and read.
+- Someone who can write to the bucket can delete your data, as without encryption. They can also hold back the newest changes, or put back an older state of the whole drive. A computer that knew the newer state notices that and stops sending. One that opens the drive for the first time does not.
+- The files that Attic keeps on your PC are not encrypted by it. Disk encryption does that.
+- It is a choice for a new, empty bucket. To encrypt a drive that you have, make a second one and copy the files over.
+- Use a key of its own for every drive.
 
 ## One drive on several computers
 
@@ -109,7 +130,7 @@ Install Attic on each of them with the same bucket. Each has its own cache and c
 
 ## macOS
 
-An experiment so far, not for real files. `install.sh` is for Linux only. One drive on several computers has not been tried with a Mac yet.
+An experiment so far, not for real files. `install.sh` is for Linux only. A Mac and a Linux PC sharing one drive has only been tried for a few minutes.
 
     cargo build --release --features nfs
     attic mount <bucket url> <mount point> <cache folder> <cache MB>
@@ -137,6 +158,7 @@ The cache takes at most the size you give it, counted as the disk stores it: whe
 - `cache.rs`: what a program waits for is asked for alone, as pieces. Whole blocks and their neighbours follow as a guess: freely for one program that waits for one read at a time, sparingly when many reads wait at once, and further ahead only after most of the block before was read. The order in which files were first used is remembered and fetched ahead next time. A late request is asked twice.
 - `journal.rs`: every change goes into a journal on this PC first. The bucket gets data segments (`seg/`), then one log object (`log/`) that makes them part of the drive, and now and then a new listing: `index` names the parts in `list/`, and only parts with changes are written again. When a segment holds mostly deleted content, what is left of it moves to a new one.
 - `lock.rs`: the locks. Built with `--features lockcheck`, the program stops as soon as two threads take locks in an order that could ever make them wait for each other.
+- `crypt.rs`: encryption. The key of the drive gives every object a key of its own (HKDF-SHA256). The list, the logs and the notes between computers are locked as a whole and bound to the name of their object. Content is locked in its pieces of 128 KiB after compressing, each with a random nonce, and bound to its object, its place there and a random number that the list has for this upload.
 - `store.rs`: S3 requests and signatures. `main.rs`: the FUSE layer and the commands. `os.rs`: what Linux and macOS do differently.
 
 `list=<MB>` after the cache size of `attic mount` changes the memory for the list; 16 is enough for a million files, a little slower.

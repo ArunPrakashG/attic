@@ -114,7 +114,7 @@ impl Mine {
 
     /// Claims this many more numbers of each kind. The first claim on a drive covers all that were given out before
     /// there were claims: those below used, and room for more. They go to this computer if it used the drive then (had).
-    /// Otherwise that computer finds them when it comes back.
+    /// Otherwise that computer finds them when it comes back. used: up to where numbers are known to be in use.
     pub async fn claim(&mut self, store: &Store, dir: &Path, want: [u32; 3], used: [u32; 3], room: [u32; 3], had: bool) -> io::Result<()> {
         let mut all = claims(store).await?;
         loop {
@@ -136,6 +136,11 @@ impl Mine {
                 self.claims.push(all[0]);
                 return self.save(dir);
             }
+            // Nobody uses numbers before they are claimed. If some are in use, a claim was taken away, and going on would
+            // give out the same ones twice.
+            if all.last().map_or(!self.claims.is_empty(), |o| (0..3).any(|k| used[k] > o.of[k][1])) {
+                return Err(Error::new(ErrorKind::InvalidData, "a claim that belongs to this drive is missing in the bucket (own/...)"));
+            }
             let mut o = Own { who: self.who, of: [[0; 2]; 3] };
             if all.is_empty() {
                 o.of = std::array::from_fn(|k| [0, used[k].saturating_add(room[k])]);
@@ -147,7 +152,7 @@ impl Mine {
                     o.of[k] = [from, end.ok_or_else(|| Error::other("this drive has used up its numbers"))?];
                 }
             }
-            match store.put(&name(all.len() + 1), seal(&o.bytes())?, true).await {
+            match store.put_records(&name(all.len() + 1), &o.bytes(), true).await {
                 Ok(()) => all.push(o),
                 Err(x) if x.kind() == ErrorKind::AlreadyExists => all.push(read(store, all.len() + 1).await?.ok_or(x)?),
                 Err(x) => return Err(x),
@@ -156,9 +161,9 @@ impl Mine {
     }
     /// Whether this computer is the one that used the drive before there were claims. Only one can say so.
     async fn take_over(&self, store: &Store) -> io::Result<bool> {
-        let body = seal(&Own { who: self.who, of: [[0; 2]; 3] }.bytes())?;
-        match store.put("own/first", body.clone(), true).await {
-            Err(x) if x.kind() == ErrorKind::AlreadyExists => Ok(store.get("own/first").await?[..] == body[..]),
+        let body = Own { who: self.who, of: [[0; 2]; 3] }.bytes();
+        match store.put_records("own/first", &body, true).await {
+            Err(x) if x.kind() == ErrorKind::AlreadyExists => Ok(store.records("own/first").await? == body),
             r => r.map(|_| true),
         }
     }
@@ -174,8 +179,8 @@ fn name(n: usize) -> String {
     format!("own/{n:08}")
 }
 async fn read(store: &Store, n: usize) -> io::Result<Option<Own>> {
-    let raw = match store.get(&name(n)).await {
-        Ok(x) => unseal(&x)?,
+    let raw = match store.records(&name(n)).await {
+        Ok(x) => x,
         Err(x) if x.kind() == ErrorKind::NotFound => return Ok(None),
         Err(x) => return Err(x),
     };

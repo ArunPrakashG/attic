@@ -7,3 +7,9 @@ if [ -z "$B" ]; then
   [ -e $P/bench.img ] || { mkdir -p $B; truncate -s 60G $P/bench.img; mkfs.btrfs -q $P/bench.img; }
   mountpoint -q $B || { sudo mount -o loop,noatime $P/bench.img $B && sudo chown $(id -u):$(id -g) $B; } || exit 1
 fi
+# LOCKED=1 runs any of them on an encrypted drive.
+if [ -n "$LOCKED" ]; then
+  REAL=$(realpath "${BIN:-$ATTIC_BIN}"); [ -e $B/drive.key ] || "$REAL" new-key $B/drive.key > /dev/null
+  printf '#!/bin/bash\nexport ATTIC_SECRET_FILE=%q; exec -a "$0" %q "$@"\n' "$B/drive.key" "$REAL" > $B/attic-locked; chmod 755 $B/attic-locked
+  BIN=$B/attic-locked; export ATTIC_BIN=$BIN
+fi

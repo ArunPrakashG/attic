@@ -1,8 +1,12 @@
 //! The remote side: requests against an S3 style bucket address, signed when a key is set.
+use crate::crypt::{EXTRA, Secret, hex, private, random};
+use crate::tree::{Cuts, Loc, PIECE, seal, span, unseal};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use bytes::Bytes;
 use ring::{digest, hmac};
-use std::io::{self, Error};
+use std::borrow::Cow;
+use std::io::{self, Error, ErrorKind};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,6 +24,8 @@ pub struct Store {
     /// The part of the address after the host: "/bucket".
     path: String,
     key: Option<Key>,
+    /// The drive's own key, when it is encrypted.
+    secret: Option<Secret>,
     region: String,
     /// Usual wait for the start of a reply, in microseconds.
     usual: AtomicU64,
@@ -36,10 +42,6 @@ pub struct Store {
 
 fn e<T: std::fmt::Display>(x: T) -> Error {
     Error::other(x.to_string())
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// UTC date and time as S3 signatures want them: 20260131 and 20260131T235959Z.
@@ -79,11 +81,7 @@ impl Store {
         let key = match std::env::var_os("ATTIC_KEY_FILE") {
             None => None,
             Some(f) => {
-                use std::os::unix::fs::PermissionsExt;
-                if std::fs::metadata(&f)?.permissions().mode() & 0o077 != 0 {
-                    return Err(e("other users can read the key file; run chmod 600 on it"));
-                }
-                let t = std::fs::read_to_string(&f)?;
+                let t = private(Path::new(&f))?;
                 let mut l = t.lines().map(|l| l.trim().to_string());
                 match (l.next(), l.next()) {
                     (Some(id), Some(secret)) if !id.is_empty() && !secret.is_empty() => Some(Key { id, secret }),
@@ -94,11 +92,85 @@ impl Store {
         if key.is_some() && !base.starts_with("https://") && !host.starts_with("127.0.0.1:") {
             return Err(e("a signed bucket address must use https"));
         }
-        Ok(Store { http, up, host: host.into(), path, base, key, region: std::env::var("ATTIC_REGION").unwrap_or("auto".into()), usual: 100_000.into(), again: 0.into(), usual_up: 500_000.into(), puts: 0.into(), puts_again: 0.into(), gets: 0.into(), bytes: 0.into() })
+        let secret = std::env::var_os("ATTIC_SECRET_FILE").map(|f| Secret::read(Path::new(&f))).transpose()?;
+        Ok(Store { secret, http, up, host: host.into(), path, base, key, region: std::env::var("ATTIC_REGION").unwrap_or("auto".into()), usual: 100_000.into(), again: 0.into(), usual_up: 500_000.into(), puts: 0.into(), puts_again: 0.into(), gets: 0.into(), bytes: 0.into() })
     }
 
     pub fn address(&self) -> &str {
         &self.base
+    }
+
+    /// What tells this drive's key from another one. None: the drive is not encrypted.
+    pub fn mark(&self) -> Option<String> {
+        self.secret.as_ref().map(Secret::mark)
+    }
+
+    /// Records as an object for the bucket.
+    pub fn wrap(&self, name: &str, raw: &[u8]) -> io::Result<Vec<u8>> {
+        let v = seal(raw)?;
+        match &self.secret {
+            Some(s) => s.lock(name, v),
+            None => Ok(v),
+        }
+    }
+    pub fn unwrap(&self, name: &str, data: &[u8]) -> io::Result<Vec<u8>> {
+        let bad = |m| Err(Error::new(ErrorKind::InvalidData, m));
+        match &self.secret {
+            Some(s) if Secret::is_locked(data) => unseal(&s.open(name, data)?),
+            None if Secret::is_locked(data) => bad("this drive is encrypted: ATTIC_SECRET_FILE must name the file with its key"),
+            // Taking it would let anyone who can write to the bucket put in a listing of their own.
+            Some(_) => unseal(data).and(bad("what is in this bucket is not encrypted; to open such a drive, leave out ATTIC_SECRET_FILE")),
+            None => unseal(data),
+        }
+    }
+    pub async fn put_records(&self, name: &str, raw: &[u8], only_new: bool) -> io::Result<()> {
+        self.put(name, self.wrap(name, raw)?, only_new).await
+    }
+    /// The records in an object. One that does not exist is an error of kind NotFound.
+    pub async fn records(&self, name: &str) -> io::Result<Vec<u8>> {
+        self.unwrap(name, &self.get(name).await?)
+    }
+
+    fn extra(&self) -> u32 {
+        if self.secret.is_some() { EXTRA } else { 0 }
+    }
+    /// The bytes that a block takes in its object.
+    pub fn size(&self, l: Loc) -> u32 {
+        l.clen + self.extra() * l.rlen.div_ceil(PIECE)
+    }
+    /// Where a piece sits in the stored block.
+    pub fn span(&self, l: Loc, cuts: &Cuts, i: u32) -> (usize, usize) {
+        let (from, to) = span(l, cuts, i);
+        (from + (self.extra() * i) as usize, to + (self.extra() * (i + 1)) as usize)
+    }
+    /// A random number for a new object, which goes into the listing. Without encryption there is none.
+    pub fn upload(&self) -> io::Result<u64> {
+        if self.secret.is_some() { Ok(u64::from_le_bytes(random()?).max(1)) } else { Ok(0) }
+    }
+    /// A compressed block as it goes into the object l.seg.
+    pub fn lock<'a>(&self, l: Loc, upload: u64, cuts: &Cuts, data: &'a [u8]) -> io::Result<Cow<'a, [u8]>> {
+        self.secret.as_ref().map_or(Ok(data.into()), |s| s.lock_block(l, upload, cuts, data).map(Cow::Owned))
+    }
+    /// A stored piece, still compressed.
+    pub fn piece<'a>(&self, l: Loc, upload: u64, i: u32, data: &'a [u8]) -> io::Result<Cow<'a, [u8]>> {
+        match &self.secret {
+            None => Ok(data.into()),
+            // Another computer sent it, and the log that says so is still to come.
+            Some(_) if upload == 0 => Err(e("the listing does not have this object yet")),
+            Some(s) => s.open_piece(l, upload, i, data).map(Cow::Owned),
+        }
+    }
+    /// A stored block, still compressed.
+    pub fn block(&self, l: Loc, upload: u64, cuts: &Cuts, data: Vec<u8>) -> io::Result<Vec<u8>> {
+        if self.secret.is_none() {
+            return Ok(data);
+        }
+        let mut v = Vec::with_capacity(l.clen as usize);
+        for i in 0..l.rlen.div_ceil(PIECE) {
+            let (from, to) = self.span(l, cuts, i);
+            v.extend_from_slice(&self.piece(l, upload, i, data.get(from..to).ok_or_else(|| e("a block has the wrong size"))?)?);
+        }
+        Ok(v)
     }
 
     /// Adds the signature (AWS version 4). Object names here are plain letters, digits and slashes, so no escaping is needed.
