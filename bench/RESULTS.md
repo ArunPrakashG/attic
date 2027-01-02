@@ -1,3 +1,16 @@
+# Previews without the photos, 2 January 2027
+
+A folder with 50 photos of about 4.4 MB each, real Cloudflare R2, a line of 158 Mbps, an empty cache. A program reads what the file manager Folio reads for the 23 previews on its screen, six at a time as Folio does. Three rounds, in turns.
+
+| | Seconds |
+|---|---|
+| Folio reads the photos (before) | 7.0, 5.9, 6.1 |
+| Folio finds the stored previews | 0.70, 0.26, 0.27 |
+
+The real Folio, on a local test server with an empty cache and an empty folder of previews, opened 23 stored previews and none of the photos.
+
+What it costs: a preview takes about 80 KB, 2% of such a photo. Two programs at the lowest priority make them after the copy, for 200 photos within 29 to 43 s. Whether the copy itself gets slower could not be measured: the cache was on a busy hard disk, and the same copy of 200 photos took 1.1 to 12 s without previews and 1.1 to 29 s with them.
+
 # What encryption costs, 2 January 2027
 
 `bench/lockspeed.sh 3`: the same work on a drive without a key and on one with it, in turns. The cache and the test server were on the same NVMe SSD, with no imitated line, so that the network hides nothing. Content that does not compress, and 10,000 small text files.

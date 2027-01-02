@@ -92,7 +92,7 @@ The last column depends on your network speed. Lookups in a large database are s
 - **Several computers need a version newer than 0.1.0 on all of them.** With 0.1.0, only one computer may use a drive. Once a newer version has written to a drive, 0.1.0 can't open it any more.
 - **Encryption is new, and a choice for new drives only.** Nobody else has checked it. Without it, R2 and S3 encrypt what they keep, but they hold the key.
 - **Only Attic can read its storage.** Files are packed and compressed in the bucket.
-- **Previews in Folio download the photos on the screen.** Folio reads the whole photo for each one, then keeps the preview.
+- **Previews of photos and videos are made while the file is on your PC.** In a version newer than 0.1.0 they are kept on the drive, in the hidden folder `.attic-previews`, so that the file manager Folio can show a folder without downloading the photos. They take about 2% of the space of the photos. Photos that were on the drive before get one when you next open them. Other file managers have not been tried. `nopreviews` at the end of the `attic mount` line turns it off.
 - **File tags work on Linux only.** Tags and notes that programs attach to a file (extended attributes, the `user.*` ones) are kept in a version newer than 0.1.0, up to 128 KB for each file. macOS can't use them on a drive that is mounted this way. When two computers tag the same file before they heard of each other, it keeps the tags of both, and a tag that one of them took off can come back.
 
 Next comes a Mac version that is ready for real files.
@@ -159,6 +159,7 @@ The cache takes at most the size you give it, counted as the disk stores it: whe
 - `journal.rs`: every change goes into a journal on this PC first. The bucket gets data segments (`seg/`), then one log object (`log/`) that makes them part of the drive, and now and then a new listing: `index` names the parts in `list/`, and only parts with changes are written again. When a segment holds mostly deleted content, what is left of it moves to a new one.
 - `lock.rs`: the locks. Built with `--features lockcheck`, the program stops as soon as two threads take locks in an order that could ever make them wait for each other.
 - `crypt.rs`: encryption. The key of the drive gives every object a key of its own (HKDF-SHA256). The list, the logs and the notes between computers are locked as a whole and bound to the name of their object. Content is locked in its pieces of 128 KiB after compressing, each with a random nonce, and bound to its object, its place there and a random number that the list has for this upload.
+- `preview.rs`: small pictures of photos and videos. The desktop's own programs make them, as the owner of the drive and never as root, a few seconds after a file was closed. Each is an ordinary file on the drive, named after the number of its photo and with the photo's date. When a file manager opens a folder, links to them are put into `~/.cache/thumbnails`.
 - `store.rs`: S3 requests and signatures. `main.rs`: the FUSE layer and the commands. `os.rs`: what Linux and macOS do differently.
 
 `list=<MB>` after the cache size of `attic mount` changes the memory for the list; 16 is enough for a million files, a little slower.
