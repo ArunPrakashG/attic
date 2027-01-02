@@ -117,7 +117,8 @@ cp $S/plain/index $S/safe/index; look "a listing that is not encrypted"
 change "
 a, b = listing[0], '$S/safe/own/00000001'; os.rename(a, a + 'x'); os.rename(b, a); os.rename(a + 'x', b)"; look "a log and a claim changed places"
 up twin key /twin || fail start; fill twin.sum 6; sudo $BIN sync $W/twin > /dev/null; down
-cp $S/twin/seg/* $S/safe/seg/; look "content of another drive with the same key"
+for f in $S/twin/seg/*; do t=$S/safe/seg/${f##*/}; n=$(stat -c %s $t 2>/dev/null || echo 0); cp $f $t; [ $(stat -c %s $t) -ge $n ] || truncate -s $n $t; done # as long as before, see above
+look "content of another drive with the same key"
 cp $S/twin/log/00000001 $S/safe/log/; look "a log of another drive with the same key"
 
 echo "== an older state, and a claim that is gone"
